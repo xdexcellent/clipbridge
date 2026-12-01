@@ -1,0 +1,15 @@
+[Unit]
+Description=ClipBridge WebSocket relay
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/clipbridge.env
+ExecStart=/usr/local/bin/clipbridge-relay
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

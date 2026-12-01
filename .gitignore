@@ -1,0 +1,6 @@
+/target/
+/dist/
+/.env
+/.env.*
+/clipbridge.env
+/deploy/clipbridge.env
