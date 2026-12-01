@@ -4,17 +4,24 @@
 #[path = "../src/client_net.rs"]
 mod client_net;
 
-use client_net::{Bulk, Event, Notify};
-use clipbridge::{direct::RelayIdentity, new_pairing, packet, pairing_key, relay_token, ACK, TEXT};
+use client_net::{Bulk, Connection, Event, Notify};
+use clipbridge::{
+    direct::{self, RelayIdentity},
+    encode_key, new_pairing, packet,
+    pairing::{self, Failure, Request, Response},
+    pairing_key, relay_token, socket_config, ACK, TEXT,
+};
 use std::{
     fs,
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, Instant},
 };
+use tokio_rustls::rustls::ClientConfig;
+use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
 
 struct Relay(Child);
 impl Drop for Relay {
@@ -60,6 +67,166 @@ fn direct_relay_authenticates_identity_and_transfers_over_ip() {
     check_transfer(true);
 }
 
+#[test]
+fn numeric_pairing_is_single_use_and_reconnects_after_relay_restart() {
+    let root = std::env::var_os("CLIPBRIDGE_TEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = TestFiles(root.join(format!("clipbridge-test-{}-pair", std::process::id())));
+    fs::create_dir(&root.0).unwrap();
+    let identity_path = root.0.join("identity.json");
+    RelayIdentity::create(&identity_path).unwrap();
+    let certificate = RelayIdentity::read(&identity_path)
+        .unwrap()
+        .public_certificate();
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_clipbridge-relay"));
+    command
+        .env(
+            "CLIPBRIDGE_TOKEN",
+            relay_token(&pairing_key(&new_pairing()).unwrap()),
+        )
+        .env("CLIPBRIDGE_LISTEN", "127.0.0.1:0")
+        .env("CLIPBRIDGE_DIRECT_LISTEN", address.to_string())
+        .env("CLIPBRIDGE_DIRECT_IDENTITY", &identity_path)
+        .stdout(Stdio::null());
+    let mut relay = Relay(command.spawn().unwrap());
+    wait_for_relay(address);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (key, ticket_a, ticket_b) = runtime.block_on(async {
+        let identity = direct::certificate_config(&certificate).unwrap();
+        let mut host = pairing_socket(address, identity.clone()).await;
+        let mut joiner = pairing_socket(address, identity.clone()).await;
+        let (private_a, public_a) = pairing::keypair().unwrap();
+        let (private_b, public_b) = pairing::keypair().unwrap();
+        pairing::send(&mut host, &Request::Create { public: public_a })
+            .await
+            .unwrap();
+        let Response::Pin(pin) = pairing_response(&mut host).await else {
+            panic!("expected numeric pin");
+        };
+        assert!(pairing::valid_pin(&pin));
+        pairing::send(
+            &mut joiner,
+            &Request::Join {
+                pin: pin.clone(),
+                public: public_b,
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Paired {
+            peer: peer_b,
+            ticket: ticket_a,
+        } = pairing_response(&mut host).await
+        else {
+            panic!("expected host ticket");
+        };
+        let Response::Paired {
+            peer: peer_a,
+            ticket: ticket_b,
+        } = pairing_response(&mut joiner).await
+        else {
+            panic!("expected guest ticket");
+        };
+        let key = pairing::shared_key(private_a, peer_b).unwrap();
+        assert_eq!(key, pairing::shared_key(private_b, peer_a).unwrap());
+        assert_ne!(ticket_a, ticket_b);
+        let mut replay = pairing_socket(address, identity).await;
+        pairing::send(
+            &mut replay,
+            &Request::Join {
+                pin,
+                public: public_b,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            pairing_response(&mut replay).await,
+            Response::Failed(Failure::Expired)
+        ));
+        (encode_key(&key), ticket_a, ticket_b)
+    });
+
+    let check_session = || {
+        let connect = |slot, name: &str, ticket: &str| {
+            let connection = Connection {
+                certificate: certificate.clone(),
+                ticket: ticket.to_owned(),
+            };
+            let (target, key) =
+                client_net::endpoint(&address.to_string(), &key, Some(&connection)).unwrap();
+            let (tx, rx) = mpsc::sync_channel(32);
+            let network =
+                client_net::start(target, key, slot, name.to_owned(), Notify { tx, window: 0 });
+            (network, rx)
+        };
+        let (a, in_a) = connect(0, "家里的电脑", &ticket_a);
+        let (_b, in_b) = connect(1, "工作电脑", &ticket_b);
+        for (rx, name) in [(&in_a, "工作电脑"), (&in_b, "家里的电脑")] {
+            wait(rx, Duration::from_secs(5), |event| match event {
+                Event::PeerName(peer) if peer == name => Some(()),
+                _ => None,
+            });
+        }
+        a.control
+            .try_send(packet(TEXT, 19, b"paired clipboard"))
+            .unwrap();
+        wait(&in_b, Duration::from_secs(3), |event| match event {
+            Event::Text { id: 19, data, .. } => {
+                assert_eq!(data, b"paired clipboard");
+                Some(())
+            }
+            _ => None,
+        });
+    };
+    check_session();
+    drop(relay);
+    relay = Relay(command.spawn().unwrap());
+    wait_for_relay(address);
+    check_session();
+    drop(relay);
+}
+
+type PairSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn pairing_socket(address: SocketAddr, identity: std::sync::Arc<ClientConfig>) -> PairSocket {
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let url = format!("wss://{}{}", direct::TLS_NAME, pairing::PATH);
+    client_async_tls_with_config(
+        url,
+        stream,
+        Some(socket_config()),
+        Some(Connector::Rustls(identity)),
+    )
+    .await
+    .unwrap()
+    .0
+}
+
+async fn pairing_response(socket: &mut PairSocket) -> Response {
+    tokio::time::timeout(Duration::from_secs(4), pairing::receive(socket))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn wait_for_relay(address: SocketAddr) {
+    let start = Instant::now();
+    while TcpStream::connect(address).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn check_transfer(direct: bool) {
     let root = std::env::var_os("CLIPBRIDGE_TEST_DIR")
         .map(PathBuf::from)
@@ -90,11 +257,7 @@ fn check_transfer(direct: bool) {
         (format!("ws://{address}"), code)
     };
     let _relay = Relay(command.spawn().unwrap());
-    let start = Instant::now();
-    while TcpStream::connect(address).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(5));
-        thread::sleep(Duration::from_millis(25));
-    }
+    wait_for_relay(address);
     if direct {
         let wrong_path = root.0.join("other.json");
         RelayIdentity::create(&wrong_path).unwrap();
@@ -120,18 +283,20 @@ fn check_transfer(direct: bool) {
     let (out_a, in_a) = mpsc::sync_channel(64);
     let (out_b, in_b) = mpsc::sync_channel(64);
     let a = client_net::start(
-        client_net::endpoint(&endpoint, &code).unwrap().0,
-        client_net::endpoint(&endpoint, &code).unwrap().1,
+        client_net::endpoint(&endpoint, &code, None).unwrap().0,
+        client_net::endpoint(&endpoint, &code, None).unwrap().1,
         0,
+        "Device A".into(),
         Notify {
             tx: out_a,
             window: 0,
         },
     );
     let b = client_net::start(
-        client_net::endpoint(&endpoint, &code).unwrap().0,
+        client_net::endpoint(&endpoint, &code, None).unwrap().0,
         key,
         1,
+        "Device B".into(),
         Notify {
             tx: out_b,
             window: 0,

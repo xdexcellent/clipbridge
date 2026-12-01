@@ -9,6 +9,7 @@ use sha2::Sha256;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 pub mod direct;
+pub mod pairing;
 
 pub const TEXT_MAX: usize = 64 * 1024;
 pub const CHUNK: usize = 64 * 1024;
@@ -24,6 +25,7 @@ pub const FINISH: u8 = 6;
 pub const ACCEPT: u8 = 7;
 pub const REJECT: u8 = 8;
 pub const FILE_DONE: u8 = 9;
+pub const DEVICE_NAME: u8 = 10;
 
 pub fn socket_config() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -41,6 +43,10 @@ pub fn pairing_key(value: &str) -> Option<[u8; 32]> {
 pub fn new_pairing() -> String {
     let mut key = [0; 32];
     OsRng.fill_bytes(&mut key);
+    URL_SAFE_NO_PAD.encode(key)
+}
+
+pub fn encode_key(key: &[u8; 32]) -> String {
     URL_SAFE_NO_PAD.encode(key)
 }
 

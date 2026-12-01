@@ -1,4 +1,7 @@
-use clipbridge::*;
+use clipbridge::{
+    pairing::{Failure, Request, Response},
+    *,
+};
 use futures_util::{SinkExt, StreamExt};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
@@ -33,6 +36,11 @@ pub const NETWORK_EVENT: u32 = WM_APP + 2;
 
 pub enum Event {
     Status(&'static str),
+    PeerName(String),
+    Pairing {
+        id: u64,
+        update: PairUpdate,
+    },
     Text {
         id: u64,
         sequence: u32,
@@ -95,16 +103,38 @@ pub enum Endpoint {
     Direct {
         address: SocketAddr,
         identity: Arc<ClientConfig>,
+        ticket: Option<String>,
     },
 }
 
-pub fn endpoint(address: &str, code: &str) -> Option<(Endpoint, [u8; 32])> {
+pub fn endpoint(
+    address: &str,
+    code: &str,
+    connection: Option<&Connection>,
+) -> Option<(Endpoint, [u8; 32])> {
     if let Ok(address) = address.parse::<SocketAddr>() {
         if address.port() == 0 {
             return None;
         }
-        let (key, identity) = direct::client_config(code)?;
-        return Some((Endpoint::Direct { address, identity }, key));
+        let (key, identity, ticket) = if let Some(connection) = connection {
+            pairing::decode_ticket(&connection.ticket)?;
+            (
+                pairing_key(code)?,
+                direct::certificate_config(&connection.certificate)?,
+                Some(connection.ticket.clone()),
+            )
+        } else {
+            let (key, identity) = direct::client_config(code)?;
+            (key, identity, None)
+        };
+        return Some((
+            Endpoint::Direct {
+                address,
+                identity,
+                ticket,
+            },
+            key,
+        ));
     }
     let uri = address
         .parse::<tokio_tungstenite::tungstenite::http::Uri>()
@@ -121,7 +151,143 @@ pub fn endpoint(address: &str, code: &str) -> Option<(Endpoint, [u8; 32])> {
     Some((Endpoint::WebSocket(address.to_owned()), pairing_key(code)?))
 }
 
-pub fn start(endpoint: Endpoint, key: [u8; 32], slot: usize, notify: Notify) -> Network {
+pub enum PairMode {
+    Create,
+    Join(String),
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub struct Connection {
+    pub certificate: String,
+    pub ticket: String,
+}
+
+pub enum PairUpdate {
+    Pin(String),
+    Paired {
+        address: String,
+        code: String,
+        slot: usize,
+        connection: Connection,
+    },
+    Failed(&'static str),
+}
+
+pub struct PairJob {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for PairJob {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+pub fn pair(mode: PairMode, id: u64, notify: Notify) -> PairJob {
+    let (cancel, done) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let send = |update| notify.send(Event::Pairing { id, update });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let Ok(runtime) = runtime else {
+            send(PairUpdate::Failed("网络初始化失败。"));
+            return;
+        };
+        runtime.block_on(async {
+            tokio::select! {
+                result = pair_session(mode, |pin| send(PairUpdate::Pin(pin))) => {
+                    send(result.unwrap_or_else(PairUpdate::Failed));
+                }
+                _ = done => {}
+            }
+        });
+    });
+    PairJob {
+        cancel: Some(cancel),
+    }
+}
+
+async fn pair_session(
+    mode: PairMode,
+    show_pin: impl FnOnce(String),
+) -> Result<PairUpdate, &'static str> {
+    const NETWORK_ERROR: &str = "连接中转失败，请稍后重试。";
+    const NOT_CONFIGURED: &str = "此安装包未配置配对服务。";
+    let address = option_env!("CLIPBRIDGE_DEFAULT_RELAY").ok_or(NOT_CONFIGURED)?;
+    let certificate = option_env!("CLIPBRIDGE_DEFAULT_RELAY_CERT").ok_or(NOT_CONFIGURED)?;
+    let identity = direct::certificate_config(certificate).ok_or(NOT_CONFIGURED)?;
+    let socket_address = address.parse::<SocketAddr>().map_err(|_| NOT_CONFIGURED)?;
+    let url = format!("wss://{}{}", direct::TLS_NAME, pairing::PATH);
+    let mut socket = time::timeout(Duration::from_secs(8), async {
+        let stream = TcpStream::connect(socket_address).await?;
+        stream.set_nodelay(true)?;
+        client_async_tls_with_config(
+            url,
+            stream,
+            Some(socket_config()),
+            Some(Connector::Rustls(identity)),
+        )
+        .await
+    })
+    .await
+    .map_err(|_| NETWORK_ERROR)?
+    .map_err(|_| NETWORK_ERROR)?
+    .0;
+    let (private, public) = pairing::keypair().map_err(|_| "无法生成配对密钥。")?;
+    let (slot, request) = match mode {
+        PairMode::Create => (0, Request::Create { public }),
+        PairMode::Join(pin) => (1, Request::Join { public, pin }),
+    };
+    pairing::send(&mut socket, &request)
+        .await
+        .map_err(|_| NETWORK_ERROR)?;
+    let mut response = time::timeout(Duration::from_secs(8), pairing::receive(&mut socket))
+        .await
+        .map_err(|_| NETWORK_ERROR)?
+        .map_err(|_| NETWORK_ERROR)?;
+    if let Response::Pin(pin) = response {
+        if slot != 0 || !pairing::valid_pin(&pin) {
+            return Err(NETWORK_ERROR);
+        }
+        show_pin(pin);
+        response = time::timeout(
+            pairing::LIFETIME + Duration::from_secs(5),
+            pairing::receive(&mut socket),
+        )
+        .await
+        .map_err(|_| "配对码已过期，请重新生成。")?
+        .map_err(|_| NETWORK_ERROR)?;
+    }
+    match response {
+        Response::Paired { peer, ticket } if pairing::decode_ticket(&ticket).is_some() => {
+            let key = pairing::shared_key(private, peer).map_err(|_| "设备配对失败，请重试。")?;
+            Ok(PairUpdate::Paired {
+                address: address.to_owned(),
+                code: encode_key(&key),
+                slot,
+                connection: Connection {
+                    certificate: certificate.to_owned(),
+                    ticket,
+                },
+            })
+        }
+        Response::Failed(Failure::Expired) => Err("配对码无效或已过期，请重新生成。"),
+        Response::Failed(Failure::Busy) => Err("配对服务繁忙，请稍后重试。"),
+        Response::Failed(Failure::Limited) => Err("尝试次数过多，请等一分钟再试。"),
+        _ => Err(NETWORK_ERROR),
+    }
+}
+
+pub fn start(
+    endpoint: Endpoint,
+    key: [u8; 32],
+    slot: usize,
+    device_name: String,
+    notify: Notify,
+) -> Network {
     let (control, control_rx) = mpsc::channel(8);
     let (bulk, bulk_rx) = mpsc::channel(2);
     let (shutdown, done) = tokio::sync::oneshot::channel();
@@ -138,6 +304,7 @@ pub fn start(endpoint: Endpoint, key: [u8; 32], slot: usize, notify: Notify) -> 
                 endpoint,
                 key,
                 slot,
+                device_name,
                 notify,
             });
             tokio::select! {
@@ -158,6 +325,7 @@ struct Settings {
     endpoint: Endpoint,
     key: [u8; 32],
     slot: usize,
+    device_name: String,
     notify: Notify,
 }
 
@@ -171,16 +339,25 @@ async fn connect(settings: &Settings, lane: &str) -> Option<Socket> {
         Endpoint::Direct { .. } => format!("wss://{}/{lane}/{slot}", direct::TLS_NAME),
     };
     let mut request = url.into_client_request().ok()?;
+    let bearer = match &settings.endpoint {
+        Endpoint::Direct {
+            ticket: Some(ticket),
+            ..
+        } => ticket.clone(),
+        _ => relay_token(&settings.key),
+    };
     request.headers_mut().insert(
         "authorization",
-        HeaderValue::from_str(&format!("Bearer {}", relay_token(&settings.key))).ok()?,
+        HeaderValue::from_str(&format!("Bearer {bearer}")).ok()?,
     );
     let handshake = async {
         match &settings.endpoint {
             Endpoint::WebSocket(_) => {
                 connect_async_with_config(request, Some(socket_config()), true).await
             }
-            Endpoint::Direct { address, identity } => {
+            Endpoint::Direct {
+                address, identity, ..
+            } => {
                 let stream = TcpStream::connect(address).await?;
                 stream.set_nodelay(true)?;
                 client_async_tls_with_config(
@@ -221,7 +398,7 @@ async fn run_control(settings: Arc<Settings>, mut commands: mpsc::Receiver<Vec<u
         while commands.try_recv().is_ok() {}
         if let Some(mut socket) = socket {
             settings.notify.send(Event::Status("已连接中转"));
-            let _ = control_session(&mut socket, &crypto, &mut commands, &settings.notify).await;
+            let _ = control_session(&mut socket, &crypto, &mut commands, &settings).await;
         }
         settings.notify.send(Event::Status("中转未连接，正在重试"));
         time::sleep(Duration::from_secs(3)).await;
@@ -232,8 +409,11 @@ async fn control_session(
     socket: &mut Socket,
     crypto: &Crypto,
     commands: &mut mpsc::Receiver<Vec<u8>>,
-    notify: &Notify,
+    settings: &Settings,
 ) -> io::Result<()> {
+    let notify = &settings.notify;
+    let name = settings.device_name.as_bytes();
+    send(socket, crypto, &packet(DEVICE_NAME, 0, name)).await?;
     let mut heartbeat = time::interval(Duration::from_secs(20));
     let mut last = Instant::now();
     loop {
@@ -252,6 +432,16 @@ async fn control_session(
                                     notify.send(Event::Text {id, sequence: clipboard_sequence(), data: data.to_vec()});
                                 }
                                 Some((ACK, id, [])) => notify.send(Event::Delivered { id }),
+                                Some((DEVICE_NAME, id @ (0 | 1), data)) => {
+                                    if let Ok(peer) = std::str::from_utf8(data) {
+                                        if pairing::valid_name(peer) {
+                                            notify.send(Event::PeerName(peer.to_owned()));
+                                            if id == 0 {
+                                                send(socket, crypto, &packet(DEVICE_NAME, 1, name)).await?;
+                                            }
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         }

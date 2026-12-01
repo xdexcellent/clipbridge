@@ -1,11 +1,17 @@
-use clipbridge::{direct::RelayIdentity, new_pairing, pairing_key, relay_token, socket_config};
+use clipbridge::{
+    direct::RelayIdentity, new_pairing, pairing, pairing_key, relay_token, socket_config,
+};
 use futures_util::{SinkExt, StreamExt};
 use std::{
+    collections::HashMap,
     env, io,
+    net::IpAddr,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
+mod relay_pair;
+use relay_pair::Pairing;
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -24,10 +30,12 @@ use tokio_tungstenite::{
 };
 
 type Tx = mpsc::Sender<Bytes>;
+type Room = Option<[u8; 32]>;
 
 struct Relay {
     token: String,
-    sockets: Mutex<[Option<Tx>; 4]>,
+    pairing: Option<Pairing>,
+    sockets: Mutex<HashMap<Room, [Option<Tx>; 4]>>,
     next_bulk: Mutex<Instant>,
     bulk_bps: u64,
 }
@@ -39,22 +47,25 @@ fn reject(status: StatusCode) -> ErrorResponse {
 }
 
 impl Relay {
-    fn route(&self, request: &Request) -> Option<usize> {
+    fn route(&self, request: &Request, direct: bool) -> Option<(Room, usize)> {
         let supplied = request
             .headers()
             .get("authorization")?
             .as_bytes()
             .strip_prefix(b"Bearer ")?;
-        if !bool::from(self.token.as_bytes().ct_eq(supplied)) || request.uri().query().is_some() {
-            return None;
+        let index = match request.uri().path() {
+            "/sync/A" => 0,
+            "/sync/B" => 1,
+            "/bulk/A" => 2,
+            "/bulk/B" => 3,
+            _ => return None,
+        };
+        if bool::from(self.token.as_bytes().ct_eq(supplied)) {
+            return Some((None, index));
         }
-        match request.uri().path() {
-            "/sync/A" => Some(0),
-            "/sync/B" => Some(1),
-            "/bulk/A" => Some(2),
-            "/bulk/B" => Some(3),
-            _ => None,
-        }
+        let pairing = self.pairing.as_ref().filter(|_| direct)?;
+        let room = pairing.authenticate(std::str::from_utf8(supplied).ok()?, index % 2)?;
+        Some((Some(room), index))
     }
 
     async fn pace(&self, bytes: usize) {
@@ -73,25 +84,46 @@ impl Relay {
 
 struct SocketLease {
     relay: Arc<Relay>,
+    room: Room,
     index: usize,
 }
 
 impl Drop for SocketLease {
     fn drop(&mut self) {
-        self.relay.sockets.lock().expect("socket lock")[self.index] = None;
+        let mut rooms = self.relay.sockets.lock().expect("socket lock");
+        if let Some(sockets) = rooms.get_mut(&self.room) {
+            sockets[self.index] = None;
+            if sockets.iter().all(Option::is_none) {
+                rooms.remove(&self.room);
+            }
+        }
     }
 }
 
-async fn handle(stream: impl AsyncRead + AsyncWrite + Unpin, relay: Arc<Relay>) {
+async fn handle(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    relay: Arc<Relay>,
+    direct: bool,
+    ip: IpAddr,
+) {
     let (tx, mut rx) = mpsc::channel::<Bytes>(4);
     let mut lease = None;
+    let mut pair_request = false;
     let handshake = accept_hdr_async_with_config(
         stream,
         |request: &Request, mut response: Response| {
-            let index = relay
-                .route(request)
+            if request.uri().query().is_some() {
+                return Err(reject(StatusCode::UNAUTHORIZED));
+            }
+            if direct && request.uri().path() == pairing::PATH && relay.pairing.is_some() {
+                pair_request = true;
+                return Ok(response);
+            }
+            let (room, index) = relay
+                .route(request, direct)
                 .ok_or_else(|| reject(StatusCode::UNAUTHORIZED))?;
-            let mut sockets = relay.sockets.lock().expect("socket lock");
+            let mut rooms = relay.sockets.lock().expect("socket lock");
+            let sockets = rooms.entry(room).or_default();
             if sockets[index].is_some() {
                 return Err(reject(StatusCode::CONFLICT));
             }
@@ -103,6 +135,7 @@ async fn handle(stream: impl AsyncRead + AsyncWrite + Unpin, relay: Arc<Relay>) 
             );
             lease = Some(SocketLease {
                 relay: relay.clone(),
+                room,
                 index,
             });
             Ok(response)
@@ -112,7 +145,17 @@ async fn handle(stream: impl AsyncRead + AsyncWrite + Unpin, relay: Arc<Relay>) 
     let Ok(Ok(socket)) = time::timeout(Duration::from_secs(5), handshake).await else {
         return;
     };
-    let index = lease.as_ref().expect("accepted socket").index;
+    if pair_request {
+        relay
+            .pairing
+            .as_ref()
+            .expect("direct pairing")
+            .serve(socket, ip)
+            .await;
+        return;
+    }
+    let lease = lease.as_ref().expect("accepted socket");
+    let (room, index) = (lease.room, lease.index);
     let (mut sink, mut source) = socket.split();
     let mut heartbeat = time::interval(Duration::from_secs(20));
     heartbeat.tick().await;
@@ -139,7 +182,12 @@ async fn handle(stream: impl AsyncRead + AsyncWrite + Unpin, relay: Arc<Relay>) 
         {
             match message {
                 Message::Binary(frame) => {
-                    let destination = relay.sockets.lock().expect("socket lock")[index ^ 1].clone();
+                    let destination = relay
+                        .sockets
+                        .lock()
+                        .expect("socket lock")
+                        .get(&room)
+                        .and_then(|sockets| sockets[index ^ 1].clone());
                     if let Some(destination) = destination {
                         if time::timeout(Duration::from_secs(12), destination.send(frame))
                             .await
@@ -164,7 +212,7 @@ async fn run_listener(
     capacity: Arc<tokio::sync::Semaphore>,
 ) -> io::Result<()> {
     loop {
-        let (socket, _) = listener.accept().await?;
+        let (socket, peer) = listener.accept().await?;
         if let Ok(permit) = capacity.clone().try_acquire_owned() {
             let relay = relay.clone();
             let tls = tls.clone();
@@ -175,10 +223,10 @@ async fn run_listener(
                     if let Ok(Ok(stream)) =
                         time::timeout(Duration::from_secs(5), acceptor.accept(socket)).await
                     {
-                        handle(stream, relay).await;
+                        handle(stream, relay, true, peer.ip()).await;
                     }
                 } else {
-                    handle(socket, relay).await;
+                    handle(socket, relay, false, peer.ip()).await;
                 }
             });
         }
@@ -199,6 +247,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", RelayIdentity::read(Path::new(path))?.pairing_code(&code)?);
             return Ok(());
         }
+        [command, path] if command == "--direct-cert" => {
+            println!("{}", RelayIdentity::read(Path::new(path))?.public_certificate());
+            return Ok(());
+        }
         [command, ..] if command == "--new-pair" && args.len() <= 2 => {
             let key = new_pairing();
             let code = if let Some(path) = args.get(1) {
@@ -212,7 +264,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         [] => {}
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput,
-            "usage: clipbridge-relay [--new-pair [identity] | --init-direct identity | --direct-pair identity]").into()),
+            "usage: clipbridge-relay [--new-pair [identity] | --init-direct identity | --direct-pair identity | --direct-cert identity]").into()),
     }
     let token = env::var("CLIPBRIDGE_TOKEN")?;
     if pairing_key(&token).is_none() {
@@ -227,15 +279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "3000000".into())
         .parse()?;
     let listener = TcpListener::bind(&listen).await?;
-    let relay = Arc::new(Relay {
-        token,
-        sockets: Mutex::new(Default::default()),
-        next_bulk: Mutex::new(Instant::now()),
-        bulk_bps,
-    });
-    let capacity = Arc::new(tokio::sync::Semaphore::new(32));
-    println!("ClipBridge listening on {listen}");
-    if let Some(address) = env::var_os("CLIPBRIDGE_DIRECT_LISTEN") {
+    let direct = if let Some(address) = env::var_os("CLIPBRIDGE_DIRECT_LISTEN") {
         let address = address
             .into_string()
             .map_err(|_| io::Error::other("invalid direct listen address"))?;
@@ -246,9 +290,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|directory| std::path::PathBuf::from(directory).join("clipbridge-direct"))
             })
             .ok_or_else(|| io::Error::other("direct listener requires a relay identity"))?;
-        let tls = TlsAcceptor::from(RelayIdentity::read(&identity)?.server_config()?);
+        let identity = RelayIdentity::read(&identity)?;
+        let pairing = Pairing::new(identity.pairing_signer());
+        let tls = TlsAcceptor::from(identity.server_config()?);
         let direct = TcpListener::bind(&address).await?;
         println!("ClipBridge TLS listening on {address}");
+        Some((direct, tls, pairing))
+    } else {
+        None
+    };
+    let (direct, pairing) = match direct {
+        Some((listener, tls, pairing)) => (Some((listener, tls)), Some(pairing)),
+        None => (None, None),
+    };
+    let relay = Arc::new(Relay {
+        token,
+        pairing,
+        sockets: Mutex::new(HashMap::new()),
+        next_bulk: Mutex::new(Instant::now()),
+        bulk_bps,
+    });
+    let capacity = Arc::new(tokio::sync::Semaphore::new(32));
+    println!("ClipBridge listening on {listen}");
+    if let Some((direct, tls)) = direct {
         tokio::try_join!(
             run_listener(listener, relay.clone(), None, capacity.clone()),
             run_listener(direct, relay, Some(tls), capacity)

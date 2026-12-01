@@ -53,6 +53,18 @@ impl RelayIdentity {
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
 
+    pub fn public_certificate(&self) -> String {
+        URL_SAFE_NO_PAD.encode(&self.certificate)
+    }
+
+    pub fn pairing_signer(&self) -> ring::hmac::Key {
+        let mut key = [0; 32];
+        hkdf::Hkdf::<sha2::Sha256>::new(None, &self.private_key)
+            .expand(b"ClipBridge relay pairing tickets v1", &mut key)
+            .expect("32-byte HKDF output");
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key)
+    }
+
     pub fn pairing_code(&self, code: &str) -> io::Result<String> {
         if pairing_key(code).is_none() {
             return Err(io::Error::new(
@@ -80,6 +92,10 @@ impl RelayIdentity {
 
 pub fn client_config(code: &str) -> Option<([u8; 32], Arc<ClientConfig>)> {
     let (key, certificate) = code.trim().strip_prefix(PREFIX)?.split_once('.')?;
+    Some((pairing_key(key)?, certificate_config(certificate)?))
+}
+
+pub fn certificate_config(certificate: &str) -> Option<Arc<ClientConfig>> {
     if certificate.len() > MAX_CERT_BYTES.div_ceil(3) * 4 {
         return None;
     }
@@ -92,5 +108,5 @@ pub fn client_config(code: &str) -> Option<([u8; 32], Arc<ClientConfig>)> {
     let config = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    Some((pairing_key(key)?, Arc::new(config)))
+    Some(Arc::new(config))
 }

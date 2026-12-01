@@ -1,6 +1,11 @@
 use super::*;
+use std::cell::OnceCell;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::{
+    Controls::WM_MOUSELEAVE,
+    HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+    Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_CANCEL, TME_LEAVE, TRACKMOUSEEVENT},
+};
 
 const WIDTH: i32 = 416;
 const HEIGHT: i32 = 526;
@@ -10,6 +15,15 @@ const ROWS: usize = 5;
 const PREVIOUS: u32 = 11;
 const NEXT: u32 = 12;
 const DISMISS: u32 = 13;
+const ANIMATE_PANEL: usize = 1;
+const ACTIONS: [u32; 6] = [
+    DISMISS,
+    MENU_SEND,
+    MENU_PAUSE,
+    MENU_SETTINGS,
+    PREVIOUS,
+    NEXT,
+];
 
 pub(super) const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     r | (g << 8) | (b << 16)
@@ -27,17 +41,168 @@ const GOLD: COLORREF = rgb(146, 93, 32);
 struct Panel {
     owner: HWND,
     first: usize,
+    rows: usize,
     hovered: u32,
     selected: Option<usize>,
+    dpi: Dpi,
+    motion: bool,
+    tracking: bool,
+    shown: Option<Instant>,
+    last_frame: Option<Instant>,
+    hover: [f32; ACTIONS.len() + ROWS],
+    fonts: OnceCell<Fonts>,
 }
 
-pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+impl Panel {
+    fn offset(&self) -> i32 {
+        (ROWS - self.rows) as i32 * ROW_HEIGHT
+    }
+
+    fn height(&self) -> i32 {
+        HEIGHT - self.offset()
+    }
+
+    fn hover_slot(&self, action: u32) -> Option<usize> {
+        ACTIONS.iter().position(|id| *id == action).or_else(|| {
+            let row = action.checked_sub(RECALL + self.first as u32)? as usize;
+            (row < self.rows).then_some(ACTIONS.len() + row)
+        })
+    }
+
+    fn highlight(&self, action: u32) -> f32 {
+        self.hover_slot(action).map_or(0.0, |slot| self.hover[slot])
+    }
+
+    fn fit(&mut self, dpi: Dpi, work: RECT) {
+        self.dpi = dpi;
+        let available = dpi.logical(work.bottom - work.top) - 16;
+        let hidden = (HEIGHT - available).max(0);
+        self.rows =
+            (ROWS as i32 - (hidden + ROW_HEIGHT - 1) / ROW_HEIGHT).clamp(1, ROWS as i32) as usize;
+    }
+
+    fn page(&mut self, first: usize) {
+        self.first = first;
+        self.selected = None;
+        self.hovered = 0;
+        self.hover.fill(0.0);
+    }
+}
+
+pub(super) const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT {
         left,
         top,
         right,
         bottom,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Dpi(i32);
+
+impl Default for Dpi {
+    fn default() -> Self {
+        Self(96)
+    }
+}
+
+impl Dpi {
+    pub(super) fn new(dpi: u32) -> Self {
+        if dpi == 0 {
+            Self::default()
+        } else {
+            Self(dpi as i32)
+        }
+    }
+
+    pub(super) unsafe fn window(hwnd: HWND) -> Self {
+        Self::new(GetDpiForWindow(hwnd))
+    }
+
+    pub(super) unsafe fn monitor(monitor: HMONITOR, fallback: Self) -> Self {
+        let (mut dpi, mut vertical) = (0, 0);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical) == 0 {
+            Self::new(dpi)
+        } else {
+            fallback
+        }
+    }
+
+    pub(super) fn pixels(self, value: i32) -> i32 {
+        (value as f32 * self.0 as f32 / 96.0).round() as i32
+    }
+
+    pub(super) fn logical(self, value: i32) -> i32 {
+        (value as f32 * 96.0 / self.0 as f32).round() as i32
+    }
+
+    pub(super) fn bounds(self, value: RECT) -> RECT {
+        rect(
+            self.pixels(value.left),
+            self.pixels(value.top),
+            self.pixels(value.right),
+            self.pixels(value.bottom),
+        )
+    }
+
+    pub(super) unsafe fn drawing(self, dc: HDC, draw: impl FnOnce(HDC)) {
+        let saved = SaveDC(dc);
+        if saved != 0 {
+            SetMapMode(dc, MM_ANISOTROPIC);
+            SetWindowExtEx(dc, 96, 96, null_mut());
+            SetViewportExtEx(dc, self.0, self.0, null_mut());
+        }
+        draw(dc);
+        if saved != 0 {
+            RestoreDC(dc, saved);
+        }
+    }
+
+    pub(super) unsafe fn buffered(self, dc: HDC, width: i32, height: i32, draw: impl FnOnce(HDC)) {
+        let (width, height) = (self.pixels(width), self.pixels(height));
+        let buffer = CreateCompatibleDC(dc);
+        let bitmap = CreateCompatibleBitmap(dc, width, height);
+        if !buffer.is_null() && !bitmap.is_null() {
+            let former = SelectObject(buffer, bitmap);
+            self.drawing(buffer, draw);
+            BitBlt(dc, 0, 0, width, height, buffer, 0, 0, SRCCOPY);
+            SelectObject(buffer, former);
+        } else {
+            self.drawing(dc, draw);
+        }
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        if !buffer.is_null() {
+            DeleteDC(buffer);
+        }
+    }
+}
+
+pub(super) fn mix(a: COLORREF, b: COLORREF, amount: f32) -> COLORREF {
+    let amount = amount.clamp(0.0, 1.0);
+    let channel = |shift: u32| {
+        let from = ((a >> shift) & 0xff) as f32;
+        let to = ((b >> shift) & 0xff) as f32;
+        ((from + (to - from) * amount).round() as u32) << shift
+    };
+    channel(0) | channel(8) | channel(16)
+}
+
+pub(super) fn ease_out(amount: f32) -> f32 {
+    1.0 - (1.0 - amount.clamp(0.0, 1.0)).powi(3)
+}
+
+pub(super) fn approach(value: &mut f32, target: f32, factor: f32) -> bool {
+    if *value == target {
+        return false;
+    }
+    *value += (target - *value) * factor;
+    if (target - *value).abs() < 0.004 {
+        *value = target;
+    }
+    true
 }
 
 pub(super) unsafe fn fill(dc: HDC, area: RECT, color: COLORREF) {
@@ -149,11 +314,23 @@ pub(super) unsafe fn app_icon(size: i32, tray: bool) -> HICON {
 }
 
 pub(super) unsafe fn brand(dc: HDC, x: i32, y: i32, size: i32) {
+    let mut corners = [
+        POINT { x, y },
+        POINT {
+            x: x + size,
+            y: y + size,
+        },
+    ];
+    let pixels = if LPtoDP(dc, corners.as_mut_ptr(), 2) != 0 {
+        (corners[1].x - corners[0].x).max(1)
+    } else {
+        size
+    };
     DrawIconEx(
         dc,
         x,
         y,
-        app_icon(size, false),
+        app_icon(pixels, false),
         size,
         size,
         0,
@@ -162,17 +339,102 @@ pub(super) unsafe fn brand(dc: HDC, x: i32, y: i32, size: i32) {
     );
 }
 
-unsafe fn button(dc: HDC, fonts: &Fonts, area: RECT, label: &str, active: bool, accent: bool) {
+unsafe fn button(dc: HDC, fonts: &Fonts, area: RECT, label: &str, hover: f32, accent: bool) {
     let (background, border, ink) = if accent {
-        let color = if active { rgb(8, 94, 83) } else { TEAL };
+        let color = mix(TEAL, rgb(8, 94, 83), hover);
         (color, color, WHITE)
-    } else if active {
-        (MINT, rgb(136, 205, 187), TEAL)
     } else {
-        (WHITE, EDGE, INK)
+        (
+            mix(WHITE, MINT, hover),
+            mix(EDGE, rgb(136, 205, 187), hover),
+            mix(INK, TEAL, hover),
+        )
     };
     card(dc, area, background, border, 13);
     text(dc, fonts.strong, label, area, ink, DT_CENTER);
+}
+
+unsafe fn panel_shape(hwnd: HWND, width: i32, height: i32, dpi: Dpi) {
+    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, dpi.pixels(24), dpi.pixels(24));
+    if !region.is_null() && SetWindowRgn(hwnd, region, 0) == 0 {
+        DeleteObject(region);
+    }
+}
+
+unsafe fn client_animations() -> bool {
+    let mut enabled: BOOL = 1;
+    SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        (&mut enabled as *mut BOOL).cast(),
+        0,
+    );
+    enabled != 0
+}
+
+unsafe fn start_animation(hwnd: HWND, panel: &mut Panel) {
+    if panel.last_frame.is_none() {
+        panel.last_frame = Some(Instant::now());
+    }
+    if SetTimer(hwnd, ANIMATE_PANEL, 15, None) == 0 {
+        panel.shown = None;
+        panel.last_frame = None;
+        panel.hover.fill(0.0);
+        if let Some(slot) = panel.hover_slot(panel.hovered) {
+            panel.hover[slot] = 1.0;
+        }
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+unsafe fn hover_panel(hwnd: HWND, panel: &mut Panel, action: u32) {
+    if panel.hovered == action {
+        return;
+    }
+    panel.hovered = action;
+    if panel.motion {
+        start_animation(hwnd, panel);
+    } else {
+        panel.hover.fill(0.0);
+        if let Some(slot) = panel.hover_slot(action) {
+            panel.hover[slot] = 1.0;
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+unsafe fn tick_panel(hwnd: HWND, panel: &mut Panel) {
+    let now = Instant::now();
+    let dt = panel
+        .last_frame
+        .replace(now)
+        .map_or(0.016, |last| (now - last).as_secs_f32());
+    if let Some(shown) = panel.shown {
+        let elapsed = ((now - shown).as_secs_f32() / 0.18).min(1.0);
+        SetLayeredWindowAttributes(
+            hwnd,
+            0,
+            (ease_out(elapsed) * 255.0).round() as u8,
+            LWA_ALPHA,
+        );
+        if elapsed == 1.0 {
+            panel.shown = None;
+        }
+    }
+    let target = panel.hover_slot(panel.hovered);
+    let factor = 1.0 - (-dt * 24.0).exp();
+    let mut changed = false;
+    for (slot, amount) in panel.hover.iter_mut().enumerate() {
+        changed |= approach(amount, if target == Some(slot) { 1.0 } else { 0.0 }, factor);
+    }
+    if changed {
+        InvalidateRect(hwnd, null(), 0);
+    }
+    if !changed && panel.shown.is_none() {
+        KillTimer(hwnd, ANIMATE_PANEL);
+        panel.last_frame = None;
+    }
 }
 
 pub(super) unsafe fn show_panel(owner: HWND, existing: HWND) -> HWND {
@@ -197,14 +459,14 @@ pub(super) unsafe fn show_panel(owner: HWND, existing: HWND) -> HWND {
             return null_mut();
         }
         let window = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             class_name.as_ptr(),
             wide("ClipBridge 历史").as_ptr(),
-            WS_POPUP | WS_BORDER,
+            WS_POPUP,
             0,
             0,
-            WIDTH + 2,
-            HEIGHT + 2,
+            WIDTH,
+            HEIGHT,
             owner,
             null_mut(),
             instance,
@@ -214,8 +476,16 @@ pub(super) unsafe fn show_panel(owner: HWND, existing: HWND) -> HWND {
             let panel = Box::new(Panel {
                 owner,
                 first: 0,
+                rows: ROWS,
                 hovered: 0,
                 selected: None,
+                dpi: Dpi::default(),
+                motion: true,
+                tracking: false,
+                shown: None,
+                last_frame: None,
+                hover: [0.0; ACTIONS.len() + ROWS],
+                fonts: OnceCell::new(),
             });
             SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(panel) as isize);
         }
@@ -226,37 +496,42 @@ pub(super) unsafe fn show_panel(owner: HWND, existing: HWND) -> HWND {
     if hwnd.is_null() {
         return hwnd;
     }
-    let panel = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel).as_mut();
-    if let Some(panel) = panel {
-        panel.first = 0;
-        panel.hovered = 0;
-        panel.selected = None;
-    }
-    let mut size: RECT = zeroed();
-    GetWindowRect(hwnd, &mut size);
-    let width = size.right - size.left;
-    let height = size.bottom - size.top;
-    let mut monitor = MONITORINFO {
+    let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+    let dpi = Dpi::monitor(monitor, Dpi::window(hwnd));
+    let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..zeroed()
     };
-    GetMonitorInfoW(
-        MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST),
-        &mut monitor,
-    );
-    let work = monitor.rcWork;
-    let x = (anchor.x - width + 20)
+    GetMonitorInfoW(monitor, &mut info);
+    let work = info.rcWork;
+    let (width, height, motion) = {
+        let panel = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel);
+        panel.page(0);
+        panel.last_frame = None;
+        panel.fit(dpi, work);
+        panel.motion = client_animations();
+        (dpi.pixels(WIDTH), dpi.pixels(panel.height()), panel.motion)
+    };
+    let x = (anchor.x - width + dpi.pixels(20))
         .max(work.left + 8)
         .min((work.right - width - 8).max(work.left + 8));
-    let bottom = (anchor.y - 14).min(work.bottom - 8);
+    let bottom = (anchor.y - dpi.pixels(14)).min(work.bottom - 8);
     let y = if bottom - height < work.top + 8 {
-        (anchor.y + 14)
+        (anchor.y + dpi.pixels(14))
             .min(work.bottom - height - 8)
             .max(work.top + 8)
     } else {
         bottom - height
     };
-    SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetLayeredWindowAttributes(hwnd, 0, if motion { 0 } else { 255 }, LWA_ALPHA);
+    panel_shape(hwnd, width, height, dpi);
+    SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
+    InvalidateRect(hwnd, null(), 0);
+    if motion {
+        let panel = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel);
+        panel.shown = Some(Instant::now());
+        start_animation(hwnd, panel);
+    }
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
     hwnd
@@ -274,14 +549,14 @@ fn body_action(panel: &Panel, x: i32, y: i32, total: usize, can_send: bool) -> u
             _ => 0,
         };
     }
-    if (478..509).contains(&y) {
+    if (478 - panel.offset()..509 - panel.offset()).contains(&y) {
         return match x {
             286..=336 if panel.first > 0 => PREVIOUS,
-            345..=395 if panel.first + ROWS < total => NEXT,
+            345..=395 if panel.first + panel.rows < total => NEXT,
             _ => 0,
         };
     }
-    if (20..396).contains(&x) && (ROW_TOP..ROW_TOP + ROW_HEIGHT * ROWS as i32).contains(&y) {
+    if (20..396).contains(&x) && (ROW_TOP..ROW_TOP + ROW_HEIGHT * panel.rows as i32).contains(&y) {
         let offset = y - ROW_TOP;
         let index = panel.first + (offset / ROW_HEIGHT) as usize;
         if offset % ROW_HEIGHT < 43 && index < total {
@@ -333,9 +608,18 @@ unsafe fn preview(dc: HDC, entry: &Entry, x: i32, y: i32) -> bool {
 }
 
 unsafe fn paint_panel(dc: HDC, panel: &Panel, app: &App) {
-    let fonts = Fonts::new();
-    fill(dc, rect(0, 0, WIDTH, HEIGHT), PAPER);
-    fill(dc, rect(0, 0, WIDTH, 76), WHITE);
+    let fonts = panel.fonts.get_or_init(|| Fonts::new());
+    let height = panel.height();
+    let footer = panel.offset();
+    fill(dc, rect(0, 0, WIDTH, height), EDGE);
+    fill(dc, rect(1, 1, WIDTH - 1, height - 1), PAPER);
+    for y in (1..75).step_by(2) {
+        fill(
+            dc,
+            rect(1, y, WIDTH - 1, (y + 2).min(75)),
+            mix(WHITE, rgb(225, 247, 242), (y - 1) as f32 / 74.0),
+        );
+    }
     fill(dc, rect(0, 75, WIDTH, 76), EDGE);
     brand(dc, 17, 13, 47);
     text(
@@ -349,13 +633,19 @@ unsafe fn paint_panel(dc: HDC, panel: &Panel, app: &App) {
     text(
         dc,
         fonts.small,
-        "跨设备剪贴板",
+        if app.config.peer_name.is_empty() {
+            "跨设备剪贴板"
+        } else {
+            &app.config.peer_name
+        },
         rect(73, 48, 340, 66),
         MUTED,
         DT_LEFT,
     );
-    if panel.hovered == DISMISS {
-        card(dc, rect(366, 21, 398, 53), MINT, MINT, 12);
+    let close_hover = panel.highlight(DISMISS);
+    if close_hover > 0.0 {
+        let surface = mix(rgb(236, 249, 246), MINT, close_hover);
+        card(dc, rect(366, 21, 398, 53), surface, surface, 12);
     }
     text(
         dc,
@@ -389,10 +679,10 @@ unsafe fn paint_panel(dc: HDC, panel: &Panel, app: &App) {
 
     button(
         dc,
-        &fonts,
+        fonts,
         rect(20, 134, 137, 169),
         "发送文件",
-        panel.hovered == MENU_SEND,
+        panel.highlight(MENU_SEND),
         app.net.is_some(),
     );
     if app.net.is_none() {
@@ -408,22 +698,22 @@ unsafe fn paint_panel(dc: HDC, panel: &Panel, app: &App) {
     }
     button(
         dc,
-        &fonts,
+        fonts,
         rect(148, 134, 264, 169),
         if app.config.paused {
             "恢复同步"
         } else {
             "暂停同步"
         },
-        panel.hovered == MENU_PAUSE,
+        panel.highlight(MENU_PAUSE),
         false,
     );
     button(
         dc,
-        &fonts,
+        fonts,
         rect(276, 134, 396, 169),
         "连接设置",
-        panel.hovered == MENU_SETTINGS,
+        panel.highlight(MENU_SETTINGS),
         false,
     );
 
@@ -444,12 +734,14 @@ unsafe fn paint_panel(dc: HDC, panel: &Panel, app: &App) {
         DT_RIGHT,
     );
     if app.history.is_empty() {
-        card(dc, rect(20, 220, 396, 400), WHITE, EDGE, 14);
+        let bottom = 400.min(height - 57);
+        card(dc, rect(20, 220, 396, bottom), WHITE, EDGE, 14);
+        let center = (220 + bottom) / 2;
         text(
             dc,
             fonts.strong,
             "暂无剪贴板历史",
-            rect(33, 288, 383, 314),
+            rect(33, center - 21, 383, center + 5),
             INK,
             DT_CENTER,
         );
@@ -457,21 +749,30 @@ unsafe fn paint_panel(dc: HDC, panel: &Panel, app: &App) {
             dc,
             fonts.small,
             "复制文字或图片后，记录会出现在这里。",
-            rect(33, 319, 383, 341),
+            rect(33, center + 7, 383, center + 29),
             MUTED,
             DT_CENTER,
         );
     }
-    for (offset, entry) in app.history.iter().skip(panel.first).take(ROWS).enumerate() {
+    for (offset, entry) in app
+        .history
+        .iter()
+        .skip(panel.first)
+        .take(panel.rows)
+        .enumerate()
+    {
         let y = ROW_TOP + offset as i32 * ROW_HEIGHT;
         let index = panel.first + offset;
-        let focus = panel.hovered == RECALL + index as u32 || panel.selected == Some(index);
-        let (surface, border) = if focus {
-            (MINT, rgb(128, 195, 180))
-        } else {
-            (WHITE, EDGE)
-        };
+        let selected = panel.selected == Some(index);
+        let hover = panel.highlight(RECALL + index as u32);
+        let amount = if selected { hover.max(0.8) } else { hover };
+        let surface = mix(WHITE, MINT, amount);
+        let border = mix(EDGE, rgb(128, 195, 180), amount);
         card(dc, rect(20, y, 396, y + 43), surface, border, 13);
+        if amount > 0.0 {
+            let accent = mix(surface, TEAL, amount);
+            card(dc, rect(22, y + 12, 25, y + 31), accent, accent, 3);
+        }
         card(
             dc,
             rect(30, y + 6, 64, y + 37),
@@ -500,42 +801,38 @@ unsafe fn paint_panel(dc: HDC, panel: &Panel, app: &App) {
         text(
             dc,
             fonts.small,
-            if entry.remote {
-                "来自另一台设备"
-            } else {
-                "来自本机"
-            },
+            entry.source_label(&app.config.peer_name),
             rect(75, y + 23, 383, y + 40),
             MUTED,
             DT_LEFT,
         );
     }
-    fill(dc, rect(20, 473, 396, 474), EDGE);
+    fill(dc, rect(20, 473 - footer, 396, 474 - footer), EDGE);
     text(
         dc,
         fonts.small,
         "点击复制 · 右键发送",
-        rect(20, 478, 270, 509),
+        rect(20, 478 - footer, 270, 509 - footer),
         MUTED,
         DT_LEFT,
     );
     if panel.first > 0 {
         button(
             dc,
-            &fonts,
-            rect(286, 478, 337, 509),
+            fonts,
+            rect(286, 478 - footer, 337, 509 - footer),
             "上页",
-            panel.hovered == PREVIOUS,
+            panel.highlight(PREVIOUS),
             false,
         );
     }
-    if panel.first + ROWS < app.history.len() {
+    if panel.first + panel.rows < app.history.len() {
         button(
             dc,
-            &fonts,
-            rect(345, 478, 396, 509),
+            fonts,
+            rect(345, 478 - footer, 396, 509 - footer),
             "下页",
-            panel.hovered == NEXT,
+            panel.highlight(NEXT),
             false,
         );
     }
@@ -564,32 +861,85 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
     let Some(app) = app else {
         return DefWindowProcW(hwnd, msg, w, l);
     };
-    let x = l as i16 as i32;
-    let y = (l >> 16) as i16 as i32;
+    let x = panel.dpi.logical(l as i16 as i32);
+    let y = panel.dpi.logical((l >> 16) as i16 as i32);
     match msg {
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut paint);
             if let Ok(app) = app.try_borrow() {
-                let buffer = CreateCompatibleDC(dc);
-                let bitmap = CreateCompatibleBitmap(dc, WIDTH, HEIGHT);
-                if !buffer.is_null() && !bitmap.is_null() {
-                    let former = SelectObject(buffer, bitmap);
-                    paint_panel(buffer, panel, &app);
-                    BitBlt(dc, 0, 0, WIDTH, HEIGHT, buffer, 0, 0, SRCCOPY);
-                    SelectObject(buffer, former);
-                } else {
-                    paint_panel(dc, panel, &app);
-                }
-                if !bitmap.is_null() {
-                    DeleteObject(bitmap);
-                }
-                if !buffer.is_null() {
-                    DeleteDC(buffer);
-                }
+                panel.dpi.buffered(dc, WIDTH, panel.height(), |buffer| {
+                    paint_panel(buffer, panel, &app)
+                });
             }
             EndPaint(hwnd, &paint);
+            return 0;
+        }
+        WM_PRINTCLIENT => {
+            if let Ok(app) = app.try_borrow() {
+                panel
+                    .dpi
+                    .buffered(w as HDC, WIDTH, panel.height(), |buffer| {
+                        paint_panel(buffer, panel, &app)
+                    });
+            }
+            return 0;
+        }
+        WM_DPICHANGED => {
+            if let Some(frame) = (l as *const RECT).as_ref() {
+                let dpi = Dpi::new((w & 0xffff) as u32);
+                let mut monitor = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..zeroed()
+                };
+                GetMonitorInfoW(
+                    MonitorFromRect(frame, MONITOR_DEFAULTTONEAREST),
+                    &mut monitor,
+                );
+                panel.fit(dpi, monitor.rcWork);
+                let (width, height) = (dpi.pixels(WIDTH), dpi.pixels(panel.height()));
+                let work = monitor.rcWork;
+                let x = frame.left.min(work.right - width - 8).max(work.left + 8);
+                let y = frame.top.min(work.bottom - height - 8).max(work.top + 8);
+                panel_shape(hwnd, width, height, dpi);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return 0;
+        }
+        WM_TIMER if w == ANIMATE_PANEL => {
+            tick_panel(hwnd, panel);
+            return 0;
+        }
+        WM_SHOWWINDOW if w == 0 => {
+            KillTimer(hwnd, ANIMATE_PANEL);
+            panel.shown = None;
+            panel.last_frame = None;
+            panel.fonts.take();
+            if panel.tracking {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_CANCEL,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tracking);
+                panel.tracking = false;
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            panel.tracking = false;
+            hover_panel(hwnd, panel, 0);
             return 0;
         }
         WM_ACTIVATE if w & 0xffff == WA_INACTIVE as usize && IsWindowVisible(hwnd) != 0 => {
@@ -603,20 +953,25 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                 return 0;
             };
             if msg == WM_MOUSEMOVE {
-                if action != panel.hovered {
-                    panel.hovered = action;
-                    InvalidateRect(hwnd, null(), 0);
+                if !panel.tracking {
+                    let mut tracking = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    panel.tracking = TrackMouseEvent(&mut tracking) != 0;
                 }
+                hover_panel(hwnd, panel, action);
             } else if msg == WM_LBUTTONUP {
                 match action {
                     PREVIOUS | NEXT => {
-                        panel.first = if action == NEXT {
-                            panel.first + ROWS
+                        let first = if action == NEXT {
+                            panel.first + panel.rows
                         } else {
-                            panel.first.saturating_sub(ROWS)
+                            panel.first.saturating_sub(panel.rows)
                         };
-                        panel.selected = None;
-                        panel.hovered = 0;
+                        panel.page(first);
                         InvalidateRect(hwnd, null(), 0);
                     }
                     0 => {}
@@ -662,7 +1017,10 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                             (index + 1).min(total - 1)
                         }
                     });
-                    panel.first = index / ROWS * ROWS;
+                    let first = index / panel.rows * panel.rows;
+                    if panel.first != first {
+                        panel.page(first);
+                    }
                     panel.selected = Some(index);
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -673,14 +1031,14 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
         WM_MOUSEWHEEL => {
             let total = app.borrow().history.len();
             let delta = (w >> 16) as i16;
-            if delta > 0 {
-                panel.first = panel.first.saturating_sub(ROWS);
-            }
-            if delta < 0 && panel.first + ROWS < total {
-                panel.first += ROWS;
-            }
-            panel.selected = None;
-            panel.hovered = 0;
+            let first = if delta > 0 {
+                panel.first.saturating_sub(panel.rows)
+            } else if delta < 0 && panel.first + panel.rows < total {
+                panel.first + panel.rows
+            } else {
+                panel.first
+            };
+            panel.page(first);
             InvalidateRect(hwnd, null(), 0);
             return 0;
         }

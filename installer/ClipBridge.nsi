@@ -13,6 +13,14 @@ RequestExecutionLevel user
 
 Name "ClipBridge"
 OutFile "${OUTPUT}"
+!ifdef VERSION
+  VIProductVersion "${VERSION}.0"
+  VIAddVersionKey /LANG=2052 "ProductName" "ClipBridge"
+  VIAddVersionKey /LANG=2052 "FileDescription" "ClipBridge 安装程序"
+  VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
+  VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
+  VIAddVersionKey /LANG=2052 "LegalCopyright" "ClipBridge contributors"
+!endif
 InstallDir "$LOCALAPPDATA\Programs\ClipBridge"
 InstallDirRegKey HKCU "Software\ClipBridge" "InstallDir"
 BrandingText "ClipBridge"
@@ -25,7 +33,7 @@ SetCompressor /SOLID lzma
 !define MUI_HEADERIMAGE_BITMAP "..\assets\header.bmp"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "..\assets\wizard.bmp"
 !define MUI_WELCOMEPAGE_TITLE "安装 ClipBridge"
-!define MUI_WELCOMEPAGE_TEXT "ClipBridge 让两台电脑共享剪贴板，也能直接发送文件。$\r$\n$\r$\n安装后，打开 ClipBridge 并在连接设置中填入中转地址、配对码和设备编号。$\r$\n$\r$\n点击「下一步」选择安装位置。"
+!define MUI_WELCOMEPAGE_TEXT "ClipBridge 让两台电脑共享剪贴板，也能发送文件。$\r$\n$\r$\n首次使用时，在一台电脑上生成配对码，再到另一台电脑输入 6 位数字。配对后会自动重连。$\r$\n$\r$\n点击「下一步」选择安装位置。"
 !define MUI_FINISHPAGE_TITLE "ClipBridge 已安装"
 !define MUI_FINISHPAGE_TEXT "打开 ClipBridge 连接两台电脑。同步状态、剪贴板历史和发送文件功能都可以从系统托盘访问。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\ClipBridge.exe"
@@ -69,6 +77,9 @@ Section "ClipBridge"
 
     WriteRegStr HKCU "Software\ClipBridge" "InstallDir" "$INSTDIR"
     WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "ClipBridge"
+    !ifdef VERSION
+        WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "${VERSION}"
+    !endif
     WriteRegStr HKCU "${UNINSTALL}" "DisplayIcon" "$INSTDIR\ClipBridge.exe"
     WriteRegStr HKCU "${UNINSTALL}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
     WriteRegStr HKCU "${UNINSTALL}" "InstallLocation" "$INSTDIR"

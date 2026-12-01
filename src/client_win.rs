@@ -5,6 +5,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use clipbridge::{packet, ACK, IMAGE_MAX, TEXT, TEXT_MAX};
 use rand::{rngs::OsRng, RngCore};
+use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -15,7 +16,7 @@ use std::{
     path::PathBuf,
     ptr::{null, null_mut},
     sync::mpsc::{self, Receiver, SyncSender},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -32,6 +33,7 @@ use windows_sys::Win32::{
     },
     UI::{
         Controls::{Dialogs::*, DRAWITEMSTRUCT},
+        Input::KeyboardAndMouse::SetFocus,
         Shell::*,
         WindowsAndMessaging::*,
     },
@@ -67,6 +69,8 @@ struct App {
     net: Option<Network>,
     events: Receiver<Event>,
     post: SyncSender<Event>,
+    pair_events: Receiver<Event>,
+    pair_post: SyncSender<Event>,
     disk: SyncSender<Disk>,
     disk_worker: Option<std::thread::JoinHandle<()>>,
     errors: Receiver<()>,
@@ -75,8 +79,10 @@ struct App {
     latest_text: Option<(u64, Instant)>,
     status: String,
     marker: u32,
+    no_cloud: u32,
     png: u32,
     last_clipboard: u32,
+    clipboard_feedback: ClipboardFeedback,
     retries: u8,
     taskbar_created: u32,
 }
@@ -92,6 +98,10 @@ pub fn run() {
 }
 
 unsafe fn launch() -> io::Result<()> {
+    // Render at the monitor's real DPI instead of being bitmap-stretched (blurry) by Windows.
+    windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+        windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    );
     let data = std::env::var_os("CLIPBRIDGE_DATA_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -129,10 +139,10 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let hwnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW,
+        WS_EX_APPWINDOW | WS_EX_LAYERED,
         class_name.as_ptr(),
         wide("ClipBridge · 连接设置").as_ptr(),
-        WS_POPUP | WS_CLIPCHILDREN,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         settings::WIDTH,
@@ -145,12 +155,18 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
     if hwnd.is_null() {
         return Err(io::Error::last_os_error());
     }
+    for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+        let icon = ui::app_icon(GetSystemMetrics(metric), false);
+        SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
+    }
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
 
     let config = store::load_config(&data);
     let history = store::history(&data);
     let (disk, work) = mpsc::sync_channel(5);
     let (disk_errors, errors) = mpsc::sync_channel(1);
     let (post, events) = mpsc::sync_channel(12);
+    let (pair_post, pair_events) = mpsc::sync_channel(2);
     let disk_dir = data.clone();
     let initial_history = history.clone();
     let worker = std::thread::spawn(move || {
@@ -167,6 +183,8 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
         net: None,
         events,
         post,
+        pair_events,
+        pair_post,
         disk,
         errors,
         recent_text: VecDeque::new(),
@@ -174,8 +192,10 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
         status: String::new(),
         disk_worker: Some(worker),
         marker: RegisterClipboardFormatW(wide("ClipBridge.InternalClipboardWrite.v1").as_ptr()),
+        no_cloud: RegisterClipboardFormatW(wide("CanUploadToCloudClipboard").as_ptr()),
         png: RegisterClipboardFormatW(wide("PNG").as_ptr()),
         last_clipboard: GetClipboardSequenceNumber(),
+        clipboard_feedback: ClipboardFeedback::default(),
         retries: 0,
         taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
     }));
@@ -189,8 +209,7 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
         SetTimer(hwnd, RETRY_TRAY, 2000, None);
     }
     app.borrow_mut().reconnect();
-    settings::shape(hwnd);
-    if app.borrow().config.code.is_empty() && !std::env::args().any(|arg| arg == "--background") {
+    if !app.borrow().config.paired() && !std::env::args().any(|arg| arg == "--background") {
         settings::show(hwnd, &app);
     }
 
@@ -218,11 +237,19 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_NCCALCSIZE {
+        // Settings draws its own title bar, while the Shell uses the window styles.
+        return 0;
+    }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, w, l);
     }
     let app = &*ptr;
+    if msg == WM_TIMER && w == settings::ANIMATE {
+        settings::tick(hwnd, app);
+        return 0;
+    }
     if (msg == WM_TIMER && w == RETRY_TRAY)
         || (msg >= 0xc000 && app.try_borrow().is_ok_and(|app| msg == app.taskbar_created))
     {
@@ -267,9 +294,35 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             let event = app
                 .try_borrow()
                 .ok()
+                .and_then(|app| app.pair_events.try_recv().ok());
+            let Some(Event::Pairing { id, update }) = event else {
+                break;
+            };
+            pairing_update(hwnd, app, id, update);
+        }
+        loop {
+            let event = app
+                .try_borrow()
+                .ok()
                 .and_then(|app| app.events.try_recv().ok());
             match event {
                 Some(Event::Offer { id, name, size }) => receive_offer(hwnd, app, id, name, size),
+                Some(Event::PeerName(name)) => {
+                    let changed = {
+                        let mut app = app.borrow_mut();
+                        if app.config.peer_name == name {
+                            false
+                        } else {
+                            app.config.peer_name = name;
+                            let _ = store::save_config(&app.data, &app.config);
+                            app.refresh_panel();
+                            true
+                        }
+                    };
+                    if changed && IsWindowVisible(hwnd) != 0 {
+                        settings::peer_changed(hwnd, app);
+                    }
+                }
                 Some(event) => {
                     if let Ok(mut app) = app.try_borrow_mut() {
                         app.on_event(event);
@@ -306,6 +359,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             0
         }
         WM_CTLCOLOREDIT => settings::edit_background(w as _),
+        WM_CTLCOLORSTATIC if l as HWND == GetDlgItem(hwnd, settings::PAIR) => {
+            settings::edit_background(w as _)
+        }
         WM_DRAWITEM => {
             if let Ok(app) = app.try_borrow() {
                 settings::draw_item(&*(l as *const DRAWITEMSTRUCT), &app.settings);
@@ -318,29 +374,30 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 y: (l >> 16) as i16 as i32,
             };
             windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point);
-            if (0..65).contains(&point.y) && point.x < 557 {
+            let (x, y) = app.try_borrow().map_or((point.x, point.y), |app| {
+                (app.settings.logical(point.x), app.settings.logical(point.y))
+            });
+            if (0..65).contains(&y) && x < 557 {
                 return HTCAPTION as LRESULT;
             }
             HTCLIENT as LRESULT
         }
+        WM_DPICHANGED => {
+            settings::dpi_changed(hwnd, app, w, l);
+            0
+        }
         WM_COMMAND => {
             match w & 0xffff {
                 SETTINGS_SAVE => save_settings(hwnd, app),
-                SETTINGS_CANCEL | settings::CLOSE => {
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-                id @ (settings::DEVICE_A | settings::DEVICE_B | settings::STARTUP) => {
-                    settings::change(hwnd, app, id);
-                }
-                id if id == settings::ADDRESS as usize || id == settings::PAIR as usize => {
-                    InvalidateRect(hwnd, null(), 0);
-                }
+                SETTINGS_CANCEL | settings::CLOSE => settings::close(hwnd, app),
+                settings::PAIR_ACTION => pairing_action(hwnd, app),
+                settings::STARTUP => settings::change(hwnd, app, settings::STARTUP),
                 _ => {}
             }
             0
         }
         WM_CLOSE => {
-            ShowWindow(hwnd, SW_HIDE);
+            settings::close(hwnd, app);
             0
         }
         WM_DESTROY => {
@@ -372,19 +429,25 @@ impl App {
 
     fn reconnect(&mut self) {
         self.net = None;
+        self.clipboard_feedback.outgoing.clear();
         while self.events.try_recv().is_ok() {}
         self.latest_text = None;
         if self.config.paused {
             self.status("同步已暂停");
             return;
         }
-        if let Some((endpoint, key)) =
-            net::endpoint(&self.config.address, &self.config.code).filter(|_| self.config.slot <= 1)
+        if let Some((endpoint, key)) = net::endpoint(
+            &self.config.address,
+            &self.config.code,
+            self.config.connection.as_ref(),
+        )
+        .filter(|_| self.config.slot <= 1)
         {
             self.net = Some(net::start(
                 endpoint,
                 key,
                 self.config.slot,
+                self.config.display_name(),
                 Notify {
                     tx: self.post.clone(),
                     window: self.hwnd as usize,
@@ -392,7 +455,7 @@ impl App {
             ));
             self.status("正在连接");
         } else {
-            self.status("请设置服务器和配对码");
+            self.status("请配对另一台电脑");
         }
     }
 
@@ -400,6 +463,8 @@ impl App {
         if let Some(network) = &self.net {
             let id = OsRng.next_u64();
             if network.control.try_send(packet(TEXT, id, data)).is_ok() {
+                self.clipboard_feedback
+                    .sent(ClipboardContent::new(false, data));
                 self.latest_text = Some((id, Instant::now()));
                 self.status("等待同步回执");
             } else {
@@ -432,7 +497,11 @@ impl App {
             image,
             size: data.len() as u64,
             preview: if image { make_preview(&data) } else { None },
+            source: (remote && !self.config.peer_name.is_empty())
+                .then(|| self.config.peer_name.clone()),
         };
+        let outgoing_image =
+            (image && sync && self.net.is_some()).then(|| ClipboardContent::new(true, &data));
         let command = if image {
             let send = self
                 .net
@@ -459,6 +528,9 @@ impl App {
             self.status("历史记录暂忙");
             return;
         }
+        if let Some(content) = outgoing_image {
+            self.clipboard_feedback.sent(content);
+        }
         self.history.insert(0, entry);
         self.history.truncate(store::HISTORY_LIMIT);
     }
@@ -481,21 +553,47 @@ impl App {
                 }
                 return;
             };
-            self.last_clipboard = GetClipboardSequenceNumber();
             self.retries = 0;
             KillTimer(self.hwnd, RETRY_CLIPBOARD);
-            let data = clip.get(self.marker, 32);
-            let capture = if data.is_some() || sensitive_clipboard() {
+            let capture = if GetClipboardOwner() == self.hwnd
+                || IsClipboardFormatAvailable(self.marker) != 0
+                || sensitive_clipboard()
+            {
                 None
             } else {
                 copy_text(&clip)
                     .map(|bytes| (false, bytes))
                     .or_else(|| copy_image(&clip, self.png).map(|bytes| (true, bytes)))
             };
+            // Reading a delayed clipboard format can itself advance the sequence.
+            self.last_clipboard = GetClipboardSequenceNumber();
             drop(clip);
             if let Some((image, data)) = capture {
-                self.remember(image, data, false, true);
+                if !self.clipboard_feedback.republished(image, &data) {
+                    self.remember(image, data, false, true);
+                }
             }
+        }
+    }
+
+    unsafe fn put_clipboard(
+        &mut self,
+        content: ClipboardContent,
+        data: &[u8],
+        expected: Option<u32>,
+    ) -> bool {
+        if let Some(sequence) = write_clipboard(self, content.image, data, expected) {
+            self.last_clipboard = sequence;
+            self.clipboard_feedback.written = Some((Instant::now(), content));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn acknowledge_text(&self, id: u64) {
+        if let Some(network) = &self.net {
+            let _ = network.control.try_send(packet(ACK, id, &[]));
         }
     }
 
@@ -506,20 +604,14 @@ impl App {
                 if self.net.is_none() {
                     return;
                 }
-                let success = unsafe {
-                    write_clipboard(
-                        self.hwnd,
-                        self.marker,
-                        self.png,
-                        false,
-                        &data,
-                        Some(sequence),
-                    )
-                };
+                let content = ClipboardContent::new(false, &data);
+                if self.clipboard_feedback.is_echo(content) {
+                    self.acknowledge_text(id);
+                    return;
+                }
+                let success = unsafe { self.put_clipboard(content, &data, Some(sequence)) };
                 if success {
-                    if let Some(network) = &self.net {
-                        let _ = network.control.try_send(packet(ACK, id, &[]));
-                    }
+                    self.acknowledge_text(id);
                     self.status("已收到文字");
                 }
                 self.remember(false, data, true, false);
@@ -528,16 +620,11 @@ impl App {
                 if self.net.is_none() {
                     return;
                 }
-                if unsafe {
-                    write_clipboard(
-                        self.hwnd,
-                        self.marker,
-                        self.png,
-                        true,
-                        &data,
-                        Some(sequence),
-                    )
-                } {
+                let content = ClipboardContent::new(true, &data);
+                if self.clipboard_feedback.is_echo(content) {
+                    return;
+                }
+                if unsafe { self.put_clipboard(content, &data, Some(sequence)) } {
                     self.status("已收到图片");
                 }
                 self.remember(true, data, true, false);
@@ -554,8 +641,84 @@ impl App {
                     self.latest_text = None;
                 }
             }
-            Event::Offer { .. } => {}
+            Event::Offer { .. } | Event::Pairing { .. } | Event::PeerName(_) => {}
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClipboardContent {
+    image: bool,
+    digest: [u8; 32],
+}
+
+impl ClipboardContent {
+    fn new(image: bool, data: &[u8]) -> Self {
+        Self {
+            image,
+            digest: Sha256::digest(data).into(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ClipboardFeedback {
+    written: Option<(Instant, ClipboardContent)>,
+    outgoing: VecDeque<(Instant, ClipboardContent)>,
+}
+
+impl ClipboardFeedback {
+    fn republished(&mut self, image: bool, data: &[u8]) -> bool {
+        self.written.take().is_some_and(|(time, content)| {
+            time.elapsed() < Duration::from_secs(2) && content == ClipboardContent::new(image, data)
+        })
+    }
+
+    fn sent(&mut self, content: ClipboardContent) {
+        self.outgoing.push_front((Instant::now(), content));
+        self.outgoing.truncate(8);
+    }
+
+    fn is_echo(&self, content: ClipboardContent) -> bool {
+        self.outgoing
+            .iter()
+            .take_while(|(time, _)| time.elapsed() < Duration::from_secs(5))
+            .any(|(_, sent)| *sent == content)
+    }
+}
+
+#[cfg(test)]
+mod clipboard_feedback_tests {
+    use super::*;
+
+    #[test]
+    fn ignores_text_and_image_feedback_without_discarding_unrelated_copies() {
+        for image in [false, true] {
+            let mut feedback = ClipboardFeedback::default();
+            let data = b"clipboard contents";
+            let content = ClipboardContent::new(image, data);
+            feedback.sent(content);
+            assert!(feedback.is_echo(content));
+            assert!(!feedback.is_echo(ClipboardContent::new(!image, data)));
+            assert!(!feedback.is_echo(ClipboardContent::new(image, b"new copy")));
+            feedback.written = Some((Instant::now(), content));
+            assert!(feedback.republished(image, data));
+            assert!(!feedback.republished(image, data));
+            feedback.written = Some((Instant::now(), content));
+            assert!(!feedback.republished(image, b"different contents"));
+        }
+    }
+
+    #[test]
+    fn identical_contents_are_accepted_after_the_feedback_window() {
+        let mut feedback = ClipboardFeedback::default();
+        let data = b"copied again later";
+        let content = ClipboardContent::new(false, data);
+        let earlier = Instant::now() - Duration::from_secs(6);
+        feedback.written = Some((earlier, content));
+        feedback.outgoing.push_front((earlier, content));
+        assert!(!feedback.republished(false, data));
+        assert!(!feedback.is_echo(content));
     }
 }
 
@@ -765,39 +928,34 @@ unsafe fn put(format: u32, bytes: &[u8]) -> bool {
 }
 
 unsafe fn write_clipboard(
-    hwnd: HWND,
-    marker: u32,
-    png: u32,
+    app: &App,
     image: bool,
     data: &[u8],
     expected: Option<u32>,
-) -> bool {
+) -> Option<u32> {
     let text;
     let (format, bytes) = if image {
-        let Some(parts) = image_parts(data, png) else {
-            return false;
-        };
-        parts
+        image_parts(data, app.png)?
     } else {
-        let Ok(value) = std::str::from_utf8(data) else {
-            return false;
-        };
+        let value = std::str::from_utf8(data).ok()?;
         text = wide(value)
             .iter()
             .flat_map(|ch| ch.to_le_bytes())
             .collect::<Vec<_>>();
         (CF_TEXT_UNICODE, text.as_slice())
     };
-    let Some(_guard) = Clipboard::open(hwnd) else {
-        return false;
-    };
+    let _guard = Clipboard::open(app.hwnd)?;
     if expected.is_some_and(|sequence| sequence != GetClipboardSequenceNumber())
         || EmptyClipboard() == 0
     {
-        return false;
+        return None;
     }
-    let _ = put(marker, b"ClipBridge");
-    put(format, bytes)
+    let _ = put(app.marker, b"ClipBridge");
+    if app.no_cloud != 0 {
+        // The local clipboard history can retain this item without sending it back via Windows sync.
+        let _ = put(app.no_cloud, &0u32.to_le_bytes());
+    }
+    put(format, bytes).then(|| GetClipboardSequenceNumber())
 }
 
 unsafe fn tray_icon(hwnd: HWND, action: u32, tip: &str) -> bool {
@@ -850,7 +1008,7 @@ unsafe fn build_menu(app: &App, left: bool) -> (HMENU, Vec<HBITMAP>) {
             let target = if index == 0 { menu } else { CreatePopupMenu() };
             for (offset, entry) in group.iter().enumerate() {
                 let id = RECALL + (index * 18 + offset) as u32;
-                menu_label(target, id, 0, &entry_label(entry));
+                menu_label(target, id, 0, &entry_label(entry, &app.config.peer_name));
                 if index == 0 {
                     if let Some(bitmap) = attach_preview(target, id, entry) {
                         thumbnails.push(bitmap);
@@ -865,7 +1023,12 @@ unsafe fn build_menu(app: &App, left: bool) -> (HMENU, Vec<HBITMAP>) {
         if !app.history.is_empty() && app.net.is_some() {
             let resend = CreatePopupMenu();
             for (index, entry) in app.history.iter().take(18).enumerate() {
-                menu_label(resend, RESEND + index as u32, 0, &entry_label(entry));
+                menu_label(
+                    resend,
+                    RESEND + index as u32,
+                    0,
+                    &entry_label(entry, &app.config.peer_name),
+                );
             }
             AppendMenuW(
                 menu,
@@ -903,15 +1066,11 @@ unsafe fn build_menu(app: &App, left: bool) -> (HMENU, Vec<HBITMAP>) {
     (menu, thumbnails)
 }
 
-fn entry_label(entry: &Entry) -> String {
+fn entry_label(entry: &Entry, peer: &str) -> String {
     format!(
-        "{}  {}",
+        "{}  · {}",
         entry.label.replace('&', "&&"),
-        if entry.remote {
-            "· 来自另一台"
-        } else {
-            "· 本机"
-        }
+        entry.source_label(peer).replace('&', "&&")
     )
 }
 
@@ -1003,7 +1162,7 @@ unsafe fn on_menu(hwnd: HWND, app: &RefCell<App>, action: u32, history: &[Entry]
                 }
                 Ok(data) if send => app.send_text(&data),
                 Ok(data) => {
-                    if write_clipboard(hwnd, app.marker, app.png, entry.image, &data, None) {
+                    if app.put_clipboard(ClipboardContent::new(entry.image, &data), &data, None) {
                         app.status("已复制历史记录");
                     } else {
                         app.status("剪贴板正在使用，请重试");
@@ -1081,41 +1240,182 @@ unsafe fn edit(hwnd: HWND, id: i32) -> String {
 }
 
 unsafe fn save_settings(hwnd: HWND, app: &RefCell<App>) {
-    let address = edit(hwnd, settings::ADDRESS)
-        .trim_end_matches('/')
-        .to_owned();
-    let code = edit(hwnd, settings::PAIR);
-    let (slot, startup) = {
+    let (pairing, busy, completed, mut config) = {
         let app = app.borrow();
-        (app.settings.slot, app.settings.startup)
+        (
+            app.settings.pairing,
+            app.settings.job.is_some(),
+            app.settings.completed.clone(),
+            app.config.clone(),
+        )
     };
-    if !(address.is_empty() && code.is_empty()) && net::endpoint(&address, &code).is_none() {
-        settings::error(hwnd, app, "请核对中转地址和配对码。");
+    if busy {
         return;
     }
-    let previous_startup = startup_enabled();
-    if let Err(error) = set_startup(startup) {
-        settings::error(hwnd, app, &format!("保存自启选项失败。{error}"));
+    let Some(name) = device_name(hwnd, app) else {
         return;
-    }
-    let config = Config {
-        address,
-        code,
-        slot,
-        paused: app.borrow().config.paused,
     };
-    let data = app.borrow().data.clone();
-    if let Err(error) = store::save_config(&data, &config) {
-        let _ = set_startup(previous_startup);
-        settings::error(hwnd, app, &format!("保存设置失败。{error}"));
-        return;
+    if let Some(mut completed) = completed {
+        completed.device_name = name;
+        finish_pairing(hwnd, app, completed);
+    } else if pairing {
+        let pin = edit(hwnd, settings::PAIR);
+        if clipbridge::pairing::valid_pin(&pin) {
+            begin_pairing(hwnd, app, net::PairMode::Join(pin));
+        } else {
+            settings::error(hwnd, app, "请输入另一台电脑生成的 6 位配对码。");
+            SetFocus(GetDlgItem(hwnd, settings::PAIR));
+        }
+    } else {
+        let renamed = config.display_name() != name;
+        config.device_name = name;
+        if persist_settings(hwnd, app, config, renamed) {
+            settings::close(hwnd, app);
+        }
     }
+}
+
+unsafe fn device_name(hwnd: HWND, app: &RefCell<App>) -> Option<String> {
+    let name = edit(hwnd, settings::NAME);
+    if clipbridge::pairing::valid_name(&name) {
+        Some(name)
+    } else {
+        settings::error(hwnd, app, "请输入 1–32 个字符的设备名。");
+        SetFocus(GetDlgItem(hwnd, settings::NAME));
+        None
+    }
+}
+
+unsafe fn pairing_action(hwnd: HWND, app: &RefCell<App>) {
+    if !app.borrow().settings.pairing {
+        {
+            let mut app = app.borrow_mut();
+            app.settings.pairing = true;
+            app.settings.error.clear();
+        }
+        settings::refresh(hwnd, app);
+        SetFocus(GetDlgItem(hwnd, settings::PAIR));
+    } else if device_name(hwnd, app).is_some() {
+        begin_pairing(hwnd, app, net::PairMode::Create);
+    }
+}
+
+unsafe fn begin_pairing(hwnd: HWND, app: &RefCell<App>, mode: net::PairMode) {
+    let creating = matches!(mode, net::PairMode::Create);
     {
         let mut app = app.borrow_mut();
-        app.config = config;
+        if app.settings.job.is_some() && !(creating && app.settings.show_pin) {
+            return;
+        }
+        let id = OsRng.next_u64();
+        app.settings.job = None;
+        app.settings.completed = None;
+        app.settings.show_pin = false;
+        app.settings.error.clear();
+        let notify = Notify {
+            tx: app.pair_post.clone(),
+            window: hwnd as usize,
+        };
+        app.settings.job = Some((id, net::pair(mode, id, notify)));
+    }
+    if creating {
+        SetDlgItemTextW(hwnd, settings::PAIR, wide("").as_ptr());
+    }
+    settings::refresh(hwnd, app);
+}
+
+unsafe fn pairing_update(hwnd: HWND, app: &RefCell<App>, id: u64, update: net::PairUpdate) {
+    if app.borrow().settings.job.as_ref().map(|job| job.0) != Some(id) {
+        return;
+    }
+    match update {
+        net::PairUpdate::Pin(pin) => {
+            app.borrow_mut().settings.show_pin = true;
+            SetDlgItemTextW(hwnd, settings::PAIR, wide(&pin).as_ptr());
+            settings::refresh(hwnd, app);
+        }
+        net::PairUpdate::Paired {
+            address,
+            code,
+            slot,
+            connection,
+        } => {
+            let device_name = edit(hwnd, settings::NAME);
+            let mut config = app.borrow().config.clone();
+            config.device_name = device_name;
+            config.peer_name.clear();
+            config.address = address;
+            config.code = code;
+            config.slot = slot;
+            config.connection = Some(connection);
+            finish_pairing(hwnd, app, config);
+        }
+        net::PairUpdate::Failed(error) => {
+            let clear = {
+                let mut app = app.borrow_mut();
+                app.settings.job = None;
+                std::mem::take(&mut app.settings.show_pin)
+            };
+            if clear {
+                SetDlgItemTextW(hwnd, settings::PAIR, wide("").as_ptr());
+            }
+            settings::refresh(hwnd, app);
+            settings::error(hwnd, app, error);
+        }
+    }
+}
+
+unsafe fn finish_pairing(hwnd: HWND, app: &RefCell<App>, config: Config) {
+    {
+        let mut app = app.borrow_mut();
+        app.settings.job = None;
+        app.settings.show_pin = false;
+        app.settings.completed = Some(config.clone());
+    }
+    if persist_settings(hwnd, app, config, true) {
+        let mut app = app.borrow_mut();
+        app.settings.pairing = false;
+        app.settings.completed = None;
+        app.settings.error.clear();
+    }
+    SetDlgItemTextW(hwnd, settings::PAIR, wide("").as_ptr());
+    settings::peer_changed(hwnd, app);
+    settings::refresh(hwnd, app);
+}
+
+unsafe fn persist_settings(
+    hwnd: HWND,
+    app: &RefCell<App>,
+    config: Config,
+    reconnect: bool,
+) -> bool {
+    let (data, startup) = {
+        let app = app.borrow();
+        (app.data.clone(), app.settings.startup)
+    };
+    let previous_startup = startup_enabled();
+    let startup_result = if previous_startup == startup {
+        Ok(())
+    } else {
+        set_startup(startup)
+    };
+    if let Err(error) = startup_result {
+        settings::error(hwnd, app, &format!("保存自启选项失败。{error}"));
+        return false;
+    }
+    if let Err(error) = store::save_config(&data, &config) {
+        if previous_startup != startup {
+            let _ = set_startup(previous_startup);
+        }
+        settings::error(hwnd, app, &format!("保存设置失败。{error}"));
+        return false;
+    }
+    let mut app = app.borrow_mut();
+    app.config = config;
+    if reconnect {
         app.reconnect();
     }
-    ShowWindow(hwnd, SW_HIDE);
+    true
 }
 
 unsafe fn startup_enabled() -> bool {

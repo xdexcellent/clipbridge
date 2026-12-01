@@ -1,4 +1,4 @@
-use crate::client_net::{compress, decompress, Bulk};
+use crate::client_net::{compress, decompress, Bulk, Connection};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,11 +19,31 @@ const HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 const INDEX: &str = "history.dat";
 
 #[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Config {
     pub address: String,
     pub code: String,
     pub slot: usize,
     pub paused: bool,
+    pub device_name: String,
+    pub peer_name: String,
+    pub connection: Option<Connection>,
+}
+
+impl Config {
+    pub fn paired(&self) -> bool {
+        !self.code.is_empty()
+    }
+
+    pub fn display_name(&self) -> String {
+        if clipbridge::pairing::valid_name(&self.device_name) {
+            return self.device_name.clone();
+        }
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|name| clipbridge::pairing::valid_name(name))
+            .unwrap_or_else(|| "这台电脑".to_owned())
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -35,6 +55,39 @@ pub struct Entry {
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl Entry {
+    pub fn source_label<'a>(&'a self, peer: &'a str) -> &'a str {
+        if !self.remote {
+            "来自本机"
+        } else if let Some(source) = self.source.as_deref() {
+            source
+        } else if peer.is_empty() {
+            "远端"
+        } else {
+            peer
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_history_resolves_the_peer_name_and_new_history_keeps_its_original_name() {
+        let mut entry: Entry =
+            serde_json::from_str(r#"{"id":1,"label":"test","remote":true,"image":false,"size":4}"#)
+                .unwrap();
+        assert_eq!(entry.source_label("书房"), "书房");
+        entry.source = Some("宿舍".to_owned());
+        assert_eq!(entry.source_label("办公室"), "宿舍");
+        entry.remote = false;
+        assert_eq!(entry.source_label("办公室"), "来自本机");
+    }
 }
 
 pub enum Disk {
