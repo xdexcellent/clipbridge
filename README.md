@@ -1,73 +1,83 @@
-# ClipBridge 0.1
+# ClipBridge
 
-两台 Windows 电脑通过自托管中转同步文字和图片，也可互发文件。客户端用 Rust 和原生 Win32，Windows x64 版解压即可运行。服务端包针对 Linux x86-64，也提供 Windows x64 版供本机测试。
+ClipBridge 是一个轻量的 Windows 托盘工具，用于在两台电脑之间同步剪贴板和发送文件。两台电脑连到同一个自托管中转服务后，即使不在同一个局域网，也可以在一台电脑上复制，在另一台直接按 `Ctrl+V`。
 
-## 使用
+## 功能
 
-1. 在中转机运行 `clipbridge-relay --new-pair`。它会输出一条 **Pairing code** 和一个 **CLIPBRIDGE_TOKEN**。配对码填进两台客户端，服务端环境只保存 `CLIPBRIDGE_TOKEN`。
-2. 启动中转程序并配置 HTTPS 反向代理。两台电脑运行 `ClipBridge.exe`，填写同一个 `wss://` 地址和配对码，设备分别填 **A**、**B**。
-3. 在 A 复制一段文字，在 B 按 **Ctrl+V**。A 的托盘提示会显示收到写入回执所用的时间。图片也会自动写入，两台电脑均可发送。
-4. 左击托盘查看历史。选择一条会写入本机剪贴板。「发送历史到另一台」可以明确重发一条旧内容。右击托盘可发送文件、暂停同步、清空历史或打开设置。
-5. 在设置内选择「登录 Windows 后自动启动」。默认关闭。开启后程序下次登录时进入托盘。移动 exe 后，在新位置重新保存自启设置。手动退出或删除程序前，可在设置关闭自启。
+- **同步文字和图片**。双向同步，收到的内容自动写入 Windows 剪贴板。
+- **找回最近复制的内容**。左键点击托盘图标查看本机复制和远端收到的记录。点选一条即可恢复到本机剪贴板，也可以手动发给另一台电脑。断网时仍可使用本机历史。
+- **发送文件**。从托盘发起传输，对方确认后选择保存路径。文件分块传输，接收端通过 SHA-256 校验后保存。
+- **轻量后台运行**。客户端用 Rust 和原生 Win32 实现，通过系统事件监听剪贴板变化。文字使用独立连接，传文件时仍可同步。登录自启可在托盘设置中开启，默认关闭。
 
-离线时可以使用本机历史。两台电脑同时在线时才实时同步内容。文件由对方确认并选择一个新文件名后开始接收，SHA-256 校验成功后写入目标路径。连接中断需要重新发送。当前中转支持一对设备。
+## 快速开始
 
-## 腾讯云 Linux 部署
+在两台 Windows 电脑上运行 `clipbridge.exe`，在一台双方都可访问的主机上运行 `clipbridge-relay`。下文提供客户端构建和中转部署命令。
 
-### 从 GitHub 拉取和更新
+运行 `clipbridge-relay --new-pair` 生成配对信息。两项输出分别用于设备配对和中转身份验证。
 
-在腾讯云上用日常登录账号运行以下命令，生成这台服务器专用的 SSH 密钥。将输出的公钥加到仓库的 **Settings → Deploy keys**，保留默认的只读权限。私钥保存在服务器上。 [GitHub 部署密钥说明](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys#deploy-keys)
+| 输出 | 填写位置 |
+| --- | --- |
+| `Pairing code` | 两台 Windows 客户端的配对码 |
+| `CLIPBRIDGE_TOKEN` | 中转服务的环境配置 |
 
-```sh
-ssh-keygen -t ed25519 -f "$HOME/.ssh/clipbridge_deploy" -C "clipbridge-tencent"
-cat "$HOME/.ssh/clipbridge_deploy.pub"
+在两台客户端的托盘设置中填入相同的中转地址（例如 `wss://clip.example.com`）和配对码，设备分别选 **A** 和 **B**。保存后，在 A 上复制一段文字，再到 B 上按 `Ctrl+V`。B 成功写入剪贴板后，A 的托盘提示会显示收到回执所用的时间。
+
+## Windows 客户端构建
+
+需要 Git、Rust stable 和与 Rust 工具链匹配的链接器。使用 MSVC 工具链时，可安装包含 C++ 构建工具和 Windows SDK 的 Visual Studio Build Tools。
+
+```powershell
+git clone https://github.com/xdexcellent/clipbridge.git
+cd clipbridge
+cargo build --locked --release --bin clipbridge
+.\target\release\clipbridge.exe
 ```
 
-添加公钥后克隆并构建中转程序。需要在服务器上安装 Git、Rust 和本机链接器。
+可将生成的 `clipbridge.exe` 复制到另一台 Windows 电脑。若移动了已启用登录自启的程序，请在新位置运行并重新保存自启设置。
+
+## Linux 中转部署
+
+以下步骤适用于使用 systemd 的 Linux 主机，需要 Git、Rust stable 和本机 C 链接器。示例使用域名和 Caddy 提供加密入口，也可以使用已有的 HTTPS 反向代理。
+
+### 构建中转并生成配对信息
 
 ```sh
-git clone --branch main -c core.sshCommand="ssh -i '$HOME/.ssh/clipbridge_deploy' -o IdentitiesOnly=yes" \
-    git@github.com:xdexcellent/clipbridge.git
+git clone https://github.com/xdexcellent/clipbridge.git
 cd clipbridge
 cargo build --locked --release --bin clipbridge-relay
+sudo install -m 0755 target/release/clipbridge-relay /usr/local/bin/clipbridge-relay
+/usr/local/bin/clipbridge-relay --new-pair
 ```
 
-首次部署按下文安装 systemd 服务和 HTTPS 代理。用 Git 构建时，将安装命令的二进制源文件改为 `target/release/clipbridge-relay`，服务文件使用仓库里的 `deploy/clipbridge.service`。之后服务器上运行以下命令，即可拉取当前分支的更新、构建并重启中转。编译成功后脚本才替换服务二进制。
+### 配置并启动服务
+
+创建环境文件，将生成的完整中转令牌填入 `CLIPBRIDGE_TOKEN`。
 
 ```sh
-sh deploy/update-relay.sh
-```
-
-### 首次安装服务
-
-在腾讯云运行 `uname -m`，如果返回 `x86_64`，可用发布包中的 `clipbridge-relay-linux-x86_64`。以下步骤使用 systemd 和 Caddy，已有 HTTPS 反向代理时可复用它。
-
-```sh
-sudo install -m 0755 clipbridge-relay-linux-x86_64 /usr/local/bin/clipbridge-relay
-clipbridge-relay --new-pair
 sudo touch /etc/clipbridge.env
 sudo chmod 0600 /etc/clipbridge.env
 sudoedit /etc/clipbridge.env
 ```
 
-将输出的令牌填入环境文件。图片与文件合计默认限速 3 Mbps，适用于这台公网出网峰值 4 Mbps 的实例。
-
 ```ini
-CLIPBRIDGE_TOKEN=在这里粘贴生成的令牌
-CLIPBRIDGE_LISTEN=127.0.0.1:8787
-CLIPBRIDGE_BULK_BPS=3000000
+CLIPBRIDGE_TOKEN=replace-with-generated-token
 ```
 
-把 `deploy/clipbridge.service` 传到服务器，并安装服务。
+中转默认在 `127.0.0.1:8787` 监听，由同一台主机上的反向代理提供公网入口。可以在环境文件中覆盖以下设置。
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `CLIPBRIDGE_LISTEN` | `127.0.0.1:8787` | 中转监听地址 |
+| `CLIPBRIDGE_BULK_BPS` | `3000000` | 图片和文件的合计中转限速，单位为 bit/s。设为 `0` 可关闭限速 |
 
 ```sh
-sudo install -m 0644 clipbridge.service /etc/systemd/system/clipbridge.service
+sudo install -m 0644 deploy/clipbridge.service /etc/systemd/system/clipbridge.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now clipbridge.service
 sudo systemctl status clipbridge.service
 ```
 
-在 Caddy 中添加以下配置，把示例域名换成指向该服务器、可提供有效 TLS 证书的域名。使用 Caddy 自动签发证书时，在腾讯云防火墙和系统防火墙放行其需要的公网端口。中转端口 8787 绑定在回环地址。
+将 Caddy 示例里的域名换成指向主机的域名。加载配置并确认 TLS 证书可用后，在 Windows 客户端填写对应的 `wss://` 地址。 [Caddy 反向代理文档](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming)
 
 ```caddyfile
 clip.example.com {
@@ -75,25 +85,33 @@ clip.example.com {
 }
 ```
 
-重载反向代理后，两台客户端填写 `wss://clip.example.com`。Caddy 的 `reverse_proxy` 自动支持 WebSocket 升级。 [Caddy 文档](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming)
+### 更新中转
 
-### 仅在 Windows 本机验证
+在 Linux 主机的仓库目录运行以下命令。
 
-在 PowerShell 中运行 Windows 版中转程序。将下面的值替换为它生成的令牌，再打开客户端。客户端地址使用 `ws://127.0.0.1:8787`。一台 Windows 电脑正常只运行一个托盘实例，源码里的传输测试可在本机启动一对测试端。
-
-```powershell
-.\clipbridge-relay-windows-x64.exe --new-pair
-$env:CLIPBRIDGE_TOKEN = '填入生成的令牌'
-.\clipbridge-relay-windows-x64.exe
+```sh
+sh deploy/update-relay.sh
 ```
 
-## 数据与范围
+脚本拉取当前分支的更新。构建成功后会替换服务二进制文件、重启服务并显示部署的提交号。已有的配对信息可继续使用。
 
-- 网络内容使用从配对码导出的独立端到端加密密钥。中转程序持有独立的访问令牌，只转发加密数据，不保存剪贴板或文件。
-- 本机配置与历史保存在 `%LOCALAPPDATA%\ClipBridge`，用当前用户的 Windows DPAPI 保护。历史限最近 100 条，内容压缩后合计最多约 64 MiB。
-- 文字最大 64 KiB，图片压缩后最大 16 MiB，文件最大 4 GiB。文字和其他数据走独立连接。历史菜单会为支持的位图显示缩略图，点选图片即可恢复。
-- 首版文件使用云端中转。以 3 Mbps 持续传输 100 MB，理论传输时间约 4 分 27 秒，实际取决于两端线路。
+## 数据与限制
 
-## 从源码构建
+剪贴板和文件内容在两端之间加密，中转通过独立令牌验证连接，只转发密文。本机设置和历史保存在 `%LOCALAPPDATA%\ClipBridge`，由 Windows DPAPI 保护。
 
-在 Windows x64 使用 Rust 和本机链接器运行 `cargo build --locked --release`。在 Linux x86-64 运行 `cargo build --locked --release --bin clipbridge-relay`。Windows 可运行 `cargo test --locked --release --test transport -- --nocapture` 复测加密图片、文件校验和并发短文本往返。
+每个中转实例支持一对设备。实时同步和文件发送需要两台电脑同时在线，文件传输中断后可重新发送。
+
+| 内容 | 上限 |
+| --- | --- |
+| 文字 | 64 KiB |
+| 图片 | 压缩后 16 MiB，解压后 40 MiB |
+| 单个文件 | 4 GiB |
+| 本机历史 | 最近 100 条，内容合计约 64 MiB |
+
+## 开发验证
+
+在 Windows 上运行集成测试，可验证加密图片传输、文件完整性和传文件期间的文字往返。
+
+```powershell
+cargo test --locked --release --test transport -- --nocapture
+```
