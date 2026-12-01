@@ -19,8 +19,10 @@ pub(super) const HEIGHT: i32 = 482;
 pub(super) const NAME: i32 = 2001;
 pub(super) const PAIR: i32 = 2002;
 pub(super) const PAIR_ACTION: usize = 2003;
+pub(super) const RELAY: i32 = 2004;
 pub(super) const STARTUP: usize = 2005;
 pub(super) const CLOSE: usize = 2006;
+pub(super) const CHANGE_RELAY: usize = 2007;
 /// Frame timer driving every settings-window animation.
 pub(super) const ANIMATE: usize = 3;
 
@@ -49,17 +51,26 @@ const LINE_BOTTOM: i32 = CARD_B - 2;
 const LINE_MID: i32 = (LINE_TOP + LINE_BOTTOM) / 2;
 const LINE_X: i32 = 93;
 
-const HOVERABLE: [usize; 5] = [PAIR_ACTION, STARTUP, CLOSE, SETTINGS_SAVE, SETTINGS_CANCEL];
+const HOVERABLE: [usize; 6] = [
+    PAIR_ACTION,
+    CHANGE_RELAY,
+    STARTUP,
+    CLOSE,
+    SETTINGS_SAVE,
+    SETTINGS_CANCEL,
+];
 
 #[derive(Default)]
 pub(super) struct Draft {
     pub(super) startup: bool,
     pub(super) error: String,
     pub(super) pairing: bool,
+    pub(super) edit_relay: bool,
     pub(super) show_pin: bool,
     pub(super) job: Option<(u64, net::PairJob)>,
     pub(super) completed: Option<Config>,
     peer: String,
+    relay: String,
     dpi: Dpi,
     input_font: HFONT,
     fonts: OnceCell<Fonts>,
@@ -69,7 +80,7 @@ pub(super) struct Draft {
     origin: (i32, i32),
     entrance: f32,
     toggle_anim: f32,
-    focus: [f32; 2],
+    focus: [f32; 3],
     hover: [f32; HOVERABLE.len()],
     shake: f32,
 }
@@ -134,11 +145,17 @@ const NAME_BOX: RECT = RECT {
     right: 606,
     bottom: 150,
 };
-const PAIR_BOX: RECT = RECT {
+const RELAY_BOX: RECT = RECT {
     left: 220,
     top: 184,
-    right: 408,
+    right: 606,
     bottom: 226,
+};
+const PAIR_BOX: RECT = RECT {
+    left: 220,
+    top: 260,
+    right: 408,
+    bottom: 302,
 };
 const RAIL: RECT = RECT {
     left: 0,
@@ -242,6 +259,8 @@ pub(super) unsafe fn show(hwnd: HWND, app: &RefCell<App>) {
         app.settings.startup = startup_enabled();
         app.settings.error.clear();
         app.settings.pairing = !config.paired();
+        app.settings.edit_relay = config.address.is_empty();
+        app.settings.relay = config.address.clone();
         app.settings.show_pin = false;
         app.settings.completed = None;
         app.settings.peer = config.peer_name.clone();
@@ -270,6 +289,7 @@ pub(super) unsafe fn show(hwnd: HWND, app: &RefCell<App>) {
     }
     if GetDlgItem(hwnd, NAME).is_null() {
         create_edit(hwnd, NAME, "例如 家里的电脑", 0, 32);
+        create_edit(hwnd, RELAY, "例如 203.0.113.10:8788", 0, 128);
         create_edit(hwnd, PAIR, "输入 6 位数字", ES_NUMBER as u32, 6);
         for (id, label, _) in BUTTONS {
             create_button(hwnd, id, label);
@@ -277,6 +297,7 @@ pub(super) unsafe fn show(hwnd: HWND, app: &RefCell<App>) {
     }
     layout(hwnd, app, dpi);
     SetDlgItemTextW(hwnd, NAME, wide(&config.display_name()).as_ptr());
+    SetDlgItemTextW(hwnd, RELAY, wide(&config.address).as_ptr());
     SetDlgItemTextW(hwnd, PAIR, wide("").as_ptr());
     refresh(hwnd, app);
     let mut frame: RECT = zeroed();
@@ -289,7 +310,7 @@ pub(super) unsafe fn show(hwnd: HWND, app: &RefCell<App>) {
         draft.last = None;
         draft.entrance = 0.0;
         draft.toggle_anim = if draft.startup { 1.0 } else { 0.0 };
-        draft.focus = [0.0; 2];
+        draft.focus.fill(0.0);
         draft.hover.fill(0.0);
         draft.shake = 0.0;
     }
@@ -313,11 +334,12 @@ pub(super) unsafe fn show(hwnd: HWND, app: &RefCell<App>) {
 }
 
 pub(super) unsafe fn refresh(hwnd: HWND, app: &RefCell<App>) {
-    let (pairing, show_pin, pending, action, save) = {
+    let (pairing, edit_relay, show_pin, pending, action, save) = {
         let app = app.borrow();
         let draft = &app.settings;
         (
             draft.pairing,
+            draft.edit_relay,
             draft.show_pin,
             draft.job.is_some(),
             draft.action_label(),
@@ -328,6 +350,14 @@ pub(super) unsafe fn refresh(hwnd: HWND, app: &RefCell<App>) {
     ShowWindow(pin, if pairing { SW_SHOWNA } else { SW_HIDE });
     SendMessageW(pin, EM_SETREADONLY, usize::from(pending), 0);
     EnableWindow(GetDlgItem(hwnd, NAME), i32::from(!pending));
+    let relay = GetDlgItem(hwnd, RELAY);
+    ShowWindow(relay, if edit_relay { SW_SHOWNA } else { SW_HIDE });
+    ShowWindow(
+        GetDlgItem(hwnd, CHANGE_RELAY as i32),
+        if edit_relay { SW_HIDE } else { SW_SHOWNA },
+    );
+    EnableWindow(relay, i32::from(!pending));
+    EnableWindow(GetDlgItem(hwnd, CHANGE_RELAY as i32), i32::from(!pending));
     EnableWindow(
         GetDlgItem(hwnd, PAIR_ACTION as i32),
         i32::from(!pending || show_pin),
@@ -351,6 +381,16 @@ pub(super) unsafe fn peer_changed(hwnd: HWND, app: &RefCell<App>) {
     InvalidateRect(hwnd, null(), 0);
 }
 
+pub(super) unsafe fn relay_changed(hwnd: HWND, app: &RefCell<App>) {
+    let relay = {
+        let mut app = app.borrow_mut();
+        let address = app.config.address.clone();
+        app.settings.relay = address.clone();
+        address
+    };
+    SetDlgItemTextW(hwnd, RELAY, wide(&relay).as_ptr());
+}
+
 /// One animation frame. Called from the ANIMATE timer.
 pub(super) unsafe fn tick(hwnd: HWND, app: &RefCell<App>) {
     if IsWindowVisible(hwnd) == 0 {
@@ -358,7 +398,7 @@ pub(super) unsafe fn tick(hwnd: HWND, app: &RefCell<App>) {
         return;
     }
     let focus = GetFocus();
-    let focused = [NAME, PAIR].map(|id| !focus.is_null() && GetDlgItem(hwnd, id) == focus);
+    let focused = [NAME, RELAY, PAIR].map(|id| !focus.is_null() && GetDlgItem(hwnd, id) == focus);
     let mut cursor: POINT = zeroed();
     GetCursorPos(&mut cursor);
     let under = WindowFromPoint(cursor);
@@ -391,7 +431,7 @@ pub(super) unsafe fn tick(hwnd: HWND, app: &RefCell<App>) {
     if approach(&mut draft.toggle_anim, toggle, k) {
         controls.push(STARTUP);
     }
-    for (index, area) in [NAME_BOX, PAIR_BOX].into_iter().enumerate() {
+    for (index, area) in [NAME_BOX, RELAY_BOX, PAIR_BOX].into_iter().enumerate() {
         let target = if focused[index] { 1.0 } else { 0.0 };
         if approach(&mut draft.focus[index], target, k) {
             dirty.push(inflate(area, 5));
@@ -428,8 +468,9 @@ pub(super) unsafe fn tick(hwnd: HWND, app: &RefCell<App>) {
     }
 }
 
-const BUTTONS: [(usize, &str, RECT); 5] = [
-    (PAIR_ACTION, "生成配对码", rect(421, 184, 606, 226)),
+const BUTTONS: [(usize, &str, RECT); 6] = [
+    (CHANGE_RELAY, "重新配置中转", rect(421, 184, 606, 226)),
+    (PAIR_ACTION, "生成配对码", rect(421, 260, 606, 302)),
     (STARTUP, "登录 Windows 后自动启动", rect(220, 351, 606, 391)),
     (SETTINGS_CANCEL, "取消", rect(388, 429, 486, 465)),
     (SETTINGS_SAVE, "保存连接", rect(496, 429, 606, 465)),
@@ -464,7 +505,7 @@ unsafe fn layout(hwnd: HWND, app: &RefCell<App>, dpi: Dpi) {
             );
         }
     };
-    for (id, area) in [(NAME, NAME_BOX), (PAIR, PAIR_BOX)] {
+    for (id, area) in [(NAME, NAME_BOX), (RELAY, RELAY_BOX), (PAIR, PAIR_BOX)] {
         place(
             id,
             rect(
@@ -563,7 +604,7 @@ pub(super) unsafe fn keyboard(hwnd: HWND, message: &MSG) -> bool {
         }
         let id = GetDlgCtrlID(message.hwnd);
         if message.wParam == 0x0d {
-            let command = if id == NAME || id == PAIR || message.hwnd == hwnd {
+            let command = if id == NAME || id == RELAY || id == PAIR || message.hwnd == hwnd {
                 SETTINGS_SAVE
             } else {
                 id as usize
@@ -777,17 +818,47 @@ unsafe fn scene(dc: HDC, draft: &Draft) {
     text(
         dc,
         fonts.label,
+        "中转服务器",
+        rect(220, 155, 606, 178),
+        INK,
+        DT_LEFT,
+    );
+    if draft.edit_relay {
+        text(
+            dc,
+            fonts.small,
+            "公网 IP:端口",
+            rect(414, 155, 606, 178),
+            MUTED,
+            DT_RIGHT,
+        );
+    }
+    text(
+        dc,
+        fonts.label,
         if draft.pairing {
             "6 位配对码"
         } else {
             "已配对设备"
         },
-        rect(220, 155, 606, 178),
+        rect(220, 231, 606, 254),
         INK,
         DT_LEFT,
     );
-    for (index, area) in [NAME_BOX, PAIR_BOX].into_iter().enumerate() {
-        if index == 1 && !draft.pairing {
+    for (index, area) in [NAME_BOX, RELAY_BOX, PAIR_BOX].into_iter().enumerate() {
+        if index == 1 && !draft.edit_relay {
+            card(dc, rect(220, 184, 408, 226), FIELD, OUTLINE, 14);
+            text(
+                dc,
+                fonts.normal,
+                &draft.relay,
+                rect(233, 184, 395, 226),
+                INK,
+                DT_LEFT,
+            );
+            continue;
+        }
+        if index == 2 && !draft.pairing {
             card(dc, area, SELECTED, OUTLINE, 14);
             let name = if draft.peer.is_empty() {
                 "已保存配对"
@@ -798,7 +869,7 @@ unsafe fn scene(dc: HDC, draft: &Draft) {
                 dc,
                 fonts.normal,
                 name,
-                rect(233, 184, 395, 226),
+                rect(233, 260, 395, 302),
                 TEAL,
                 DT_LEFT,
             );
@@ -811,12 +882,12 @@ unsafe fn scene(dc: HDC, draft: &Draft) {
         }
         card(dc, area, FIELD, mix(OUTLINE, TEAL, focus), 14);
     }
-    dot(dc, 226, 244, 7, rgb(224, 242, 237));
+    dot(dc, 226, 320, 7, rgb(224, 242, 237));
     text(
         dc,
         fonts.tiny,
         "i",
-        rect(219, 233, 234, 256),
+        rect(219, 309, 234, 332),
         TEAL,
         DT_CENTER,
     );
@@ -825,31 +896,19 @@ unsafe fn scene(dc: HDC, draft: &Draft) {
         fonts.small,
         if draft.show_pin {
             "在另一台电脑输入此码，5 分钟内有效。"
+        } else if draft.job.is_some() {
+            "正在联系中转服务…"
+        } else if draft.edit_relay && !draft.relay.is_empty() {
+            "两台设备需要在新中转上重新配对。"
         } else if draft.pairing {
             "生成配对码，或输入另一台电脑给出的码。"
         } else {
             "重新打开 ClipBridge 时会自动连接此设备。"
         },
-        rect(240, 232, 606, 257),
+        rect(240, 308, 606, 333),
         MUTED,
         DT_LEFT,
     );
-    if draft.job.is_some() || draft.show_pin {
-        card(dc, rect(220, 270, 606, 320), SELECTED, OUTLINE, 14);
-        let status = if draft.show_pin {
-            "等待另一台电脑加入…"
-        } else {
-            "正在联系中转服务…"
-        };
-        text(
-            dc,
-            fonts.normal,
-            status,
-            rect(235, 270, 591, 320),
-            TEAL,
-            DT_LEFT,
-        );
-    }
     fill(dc, rect(220, 411, 606, 412), OUTLINE);
     if !draft.error.is_empty() {
         let shift = ((draft.shake * 26.0).sin() * 6.0 * draft.shake).round() as i32;
@@ -902,7 +961,7 @@ unsafe fn draw_control(item: &DRAWITEMSTRUCT, draft: &Draft, dc: HDC) {
     let hover = draft.hover(id);
     fill(dc, r, WHITE);
     match id {
-        PAIR_ACTION => {
+        PAIR_ACTION | CHANGE_RELAY => {
             let edge = mix(OUTLINE, HOVER_EDGE, hover);
             let border = if focused { TEAL } else { edge };
             let surface = mix(FIELD, SELECTED, if pressed { 1.0 } else { hover });
@@ -910,7 +969,11 @@ unsafe fn draw_control(item: &DRAWITEMSTRUCT, draft: &Draft, dc: HDC) {
             text(
                 dc,
                 fonts.label,
-                draft.action_label(),
+                if id == CHANGE_RELAY {
+                    "重新配置中转"
+                } else {
+                    draft.action_label()
+                },
                 r,
                 if disabled { MUTED } else { TEAL },
                 DT_CENTER,

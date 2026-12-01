@@ -18,23 +18,21 @@ ClipBridge 是一个轻量的 Windows 托盘工具，用于在两台电脑之间
 
 ## 快速开始
 
-在两台 Windows 电脑上安装客户端。发布版已内置默认中转。首次打开会进入连接设置，也可从系统托盘打开。
+先部署一台可从两台电脑访问的 [ClipBridge 中转](#linux-中转部署)。在两台 Windows 电脑上安装客户端，首次打开会进入连接设置。
 
-1. 两台电脑各自填写设备名。
-2. 在一台电脑上点击 **生成配对码**。
-3. 在另一台输入 6 位数字，点击 **加入配对**。配对码有效期为 5 分钟，成功使用后即失效。
+1. 两台电脑各自填写设备名和相同的中转 `IP:端口`。
+2. 在一台电脑上点击 **生成配对码**。首次连接时请核对中转的证书指纹。
+3. 在另一台输入 6 位数字，点击 **加入配对**，核对同一个指纹。配对码有效期为 5 分钟，成功使用后即失效。
 
-配对成功后，在一台电脑上复制文字，到另一台按 `Ctrl+V`。重启应用后会自动恢复连接。需要更换配对设备时，在连接设置中点击 **重新配对**。升级安装会继续使用此前保存的配对。
+配对成功后，在一台电脑上复制文字，到另一台按 `Ctrl+V`。重启应用后会自动连接保存的中转和配对设备。换服务器时，在两台电脑的连接设置中点 **重新配置中转**，输入新地址并重新配对。覆盖安装会继续使用此前保存的设置。
 
 ## Windows 客户端构建
 
-需要 Git、Rust stable 和与 Rust 工具链匹配的链接器。使用 MSVC 工具链时，可安装包含 C++ 构建工具和 Windows SDK 的 Visual Studio Build Tools。编译前为安装包预置中转公网地址和公开证书，并在两台设备上使用同一份构建。
+需要 Git、Rust stable 和与 Rust 工具链匹配的链接器。使用 MSVC 工具链时，可安装包含 C++ 构建工具和 Windows SDK 的 Visual Studio Build Tools。中转地址在客户端首次配对时填写。
 
 ```powershell
 git clone https://github.com/xdexcellent/clipbridge.git ClipBridge-src
 cd ClipBridge-src
-$env:CLIPBRIDGE_DEFAULT_RELAY = '203.0.113.10:8788'
-$env:CLIPBRIDGE_DEFAULT_RELAY_CERT = (Get-Content .\relay-public-cert.txt -Raw).Trim()
 cargo build --locked --release --bin clipbridge
 .\target\release\clipbridge.exe
 ```
@@ -65,7 +63,7 @@ sudo install -m 0755 target/release/clipbridge-relay /usr/local/bin/clipbridge-r
 
 ### 公网 IP 直连
 
-在启动服务前生成中转身份，并使用 systemd 凭据功能把身份文件交给服务进程。以下示例使用 TCP `8788`，在服务器和云防火墙放行对应端口。Windows 客户端用构建时预置的公开证书验证中转身份。
+在启动服务前生成中转身份，并使用 systemd 凭据功能把身份文件交给服务进程。以下示例使用 TCP `8788`，在服务器和云防火墙放行对应端口。
 
 ```sh
 sudo install -d -m 0700 /etc/clipbridge
@@ -78,10 +76,10 @@ Environment=CLIPBRIDGE_DIRECT_LISTEN=0.0.0.0:8788
 EOF
 ```
 
-导出公开证书，将其保存为 Windows 构建步骤中的 `relay-public-cert.txt`。重启或升级中转时，保留同一个 `direct.json`，已配对的客户端即可继续连接。
+查看证书的 SHA-256 指纹，通过可信渠道发给配对用户。客户端在首次配对时显示该指纹供核对。重启或升级中转时，保留同一个 `direct.json`，已配对的客户端即可继续连接。
 
 ```sh
-sudo /usr/local/bin/clipbridge-relay --direct-cert /etc/clipbridge/direct.json > relay-public-cert.txt
+sudo /usr/local/bin/clipbridge-relay --direct-fingerprint /etc/clipbridge/direct.json
 ```
 
 ### 配置并启动服务

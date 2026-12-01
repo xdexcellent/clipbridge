@@ -391,6 +391,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 SETTINGS_SAVE => save_settings(hwnd, app),
                 SETTINGS_CANCEL | settings::CLOSE => settings::close(hwnd, app),
                 settings::PAIR_ACTION => pairing_action(hwnd, app),
+                settings::CHANGE_RELAY => change_relay(hwnd, app),
                 settings::STARTUP => settings::change(hwnd, app, settings::STARTUP),
                 _ => {}
             }
@@ -1300,7 +1301,58 @@ unsafe fn pairing_action(hwnd: HWND, app: &RefCell<App>) {
     }
 }
 
+unsafe fn change_relay(hwnd: HWND, app: &RefCell<App>) {
+    {
+        let mut app = app.borrow_mut();
+        if app.settings.job.is_some() {
+            return;
+        }
+        app.settings.edit_relay = true;
+        app.settings.pairing = true;
+        app.settings.completed = None;
+        app.settings.error.clear();
+    }
+    settings::relay_changed(hwnd, app);
+    SetDlgItemTextW(hwnd, settings::PAIR, wide("").as_ptr());
+    settings::refresh(hwnd, app);
+    SetFocus(GetDlgItem(hwnd, settings::RELAY));
+}
+
 unsafe fn begin_pairing(hwnd: HWND, app: &RefCell<App>, mode: net::PairMode) {
+    let (address, saved_address, saved_certificate, editing) = {
+        let app = app.borrow();
+        let address = if app.settings.edit_relay {
+            edit(hwnd, settings::RELAY)
+        } else {
+            app.config.address.clone()
+        };
+        let saved_certificate = app
+            .config
+            .connection
+            .as_ref()
+            .map(|connection| &*connection.certificate)
+            .or_else(|| clipbridge::direct::split_code(&app.config.code).map(|(_, cert)| cert));
+        (
+            address,
+            app.config.address.clone(),
+            saved_certificate.map(str::to_owned),
+            app.settings.edit_relay,
+        )
+    };
+    let Ok(address) = address.parse::<std::net::SocketAddr>() else {
+        if !editing {
+            change_relay(hwnd, app);
+        }
+        settings::error(hwnd, app, "请输入中转 IP 和端口，例如 203.0.113.10:8788。");
+        SetFocus(GetDlgItem(hwnd, settings::RELAY));
+        return;
+    };
+    if address.port() == 0 || address.ip().is_unspecified() {
+        settings::error(hwnd, app, "请填写可访问的中转 IP 和非零端口。");
+        SetFocus(GetDlgItem(hwnd, settings::RELAY));
+        return;
+    }
+    let certificate = saved_certificate.filter(|_| saved_address.parse().ok() == Some(address));
     let creating = matches!(mode, net::PairMode::Create);
     {
         let mut app = app.borrow_mut();
@@ -1316,7 +1368,7 @@ unsafe fn begin_pairing(hwnd: HWND, app: &RefCell<App>, mode: net::PairMode) {
             tx: app.pair_post.clone(),
             window: hwnd as usize,
         };
-        app.settings.job = Some((id, net::pair(mode, id, notify)));
+        app.settings.job = Some((id, net::pair(address, certificate, mode, id, notify)));
     }
     if creating {
         SetDlgItemTextW(hwnd, settings::PAIR, wide("").as_ptr());
@@ -1329,6 +1381,24 @@ unsafe fn pairing_update(hwnd: HWND, app: &RefCell<App>, id: u64, update: net::P
         return;
     }
     match update {
+        net::PairUpdate::ConfirmRelay {
+            address,
+            fingerprint,
+            decision,
+        } => {
+            let message = format!(
+                "中转地址：{address}\n\n证书 SHA-256 指纹：\n{}\n{}\n\n请与中转管理员提供的指纹核对。一致后选择「是」继续配对。",
+                &fingerprint[..32],
+                &fingerprint[32..],
+            );
+            let accepted = MessageBoxW(
+                hwnd,
+                wide(&message).as_ptr(),
+                wide("ClipBridge · 验证中转").as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            ) == IDYES;
+            let _ = decision.send(accepted);
+        }
         net::PairUpdate::Pin(pin) => {
             app.borrow_mut().settings.show_pin = true;
             SetDlgItemTextW(hwnd, settings::PAIR, wide(&pin).as_ptr());
@@ -1375,11 +1445,15 @@ unsafe fn finish_pairing(hwnd: HWND, app: &RefCell<App>, config: Config) {
     if persist_settings(hwnd, app, config, true) {
         let mut app = app.borrow_mut();
         app.settings.pairing = false;
+        app.settings.edit_relay = false;
         app.settings.completed = None;
         app.settings.error.clear();
     }
     SetDlgItemTextW(hwnd, settings::PAIR, wide("").as_ptr());
     settings::peer_changed(hwnd, app);
+    if !app.borrow().settings.edit_relay {
+        settings::relay_changed(hwnd, app);
+    }
     settings::refresh(hwnd, app);
 }
 

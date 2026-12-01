@@ -164,6 +164,11 @@ pub struct Connection {
 
 pub enum PairUpdate {
     Pin(String),
+    ConfirmRelay {
+        address: SocketAddr,
+        fingerprint: String,
+        decision: tokio::sync::oneshot::Sender<bool>,
+    },
     Paired {
         address: String,
         code: String,
@@ -185,7 +190,13 @@ impl Drop for PairJob {
     }
 }
 
-pub fn pair(mode: PairMode, id: u64, notify: Notify) -> PairJob {
+pub fn pair(
+    address: SocketAddr,
+    certificate: Option<String>,
+    mode: PairMode,
+    id: u64,
+    notify: Notify,
+) -> PairJob {
     let (cancel, done) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let send = |update| notify.send(Event::Pairing { id, update });
@@ -198,7 +209,7 @@ pub fn pair(mode: PairMode, id: u64, notify: Notify) -> PairJob {
         };
         runtime.block_on(async {
             tokio::select! {
-                result = pair_session(mode, |pin| send(PairUpdate::Pin(pin))) => {
+                result = pair_session(address, certificate, mode, &send) => {
                     send(result.unwrap_or_else(PairUpdate::Failed));
                 }
                 _ = done => {}
@@ -211,18 +222,40 @@ pub fn pair(mode: PairMode, id: u64, notify: Notify) -> PairJob {
 }
 
 async fn pair_session(
+    address: SocketAddr,
+    certificate: Option<String>,
     mode: PairMode,
-    show_pin: impl FnOnce(String),
+    notify: impl Fn(PairUpdate),
 ) -> Result<PairUpdate, &'static str> {
-    const NETWORK_ERROR: &str = "连接中转失败，请稍后重试。";
-    const NOT_CONFIGURED: &str = "此安装包未配置配对服务。";
-    let address = option_env!("CLIPBRIDGE_DEFAULT_RELAY").ok_or(NOT_CONFIGURED)?;
-    let certificate = option_env!("CLIPBRIDGE_DEFAULT_RELAY_CERT").ok_or(NOT_CONFIGURED)?;
-    let identity = direct::certificate_config(certificate).ok_or(NOT_CONFIGURED)?;
-    let socket_address = address.parse::<SocketAddr>().map_err(|_| NOT_CONFIGURED)?;
+    const NETWORK_ERROR: &str = "中转连接失败，请检查地址和服务器状态。";
+    let certificate = if let Some(certificate) = certificate {
+        certificate
+    } else {
+        let certificate = time::timeout(Duration::from_secs(8), direct::probe_certificate(address))
+            .await
+            .map_err(|_| NETWORK_ERROR)?
+            .map_err(|_| NETWORK_ERROR)?;
+        let fingerprint = direct::fingerprint(&certificate).ok_or("无法读取中转证书指纹。")?;
+        let (decision, accepted) = tokio::sync::oneshot::channel();
+        notify(PairUpdate::ConfirmRelay {
+            address,
+            fingerprint,
+            decision,
+        });
+        if !time::timeout(Duration::from_secs(180), accepted)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false)
+        {
+            return Err("已取消中转验证。");
+        }
+        certificate
+    };
+    let identity = direct::certificate_config(&certificate).ok_or("中转证书无效。")?;
     let url = format!("wss://{}{}", direct::TLS_NAME, pairing::PATH);
     let mut socket = time::timeout(Duration::from_secs(8), async {
-        let stream = TcpStream::connect(socket_address).await?;
+        let stream = TcpStream::connect(address).await?;
         stream.set_nodelay(true)?;
         client_async_tls_with_config(
             url,
@@ -252,7 +285,7 @@ async fn pair_session(
         if slot != 0 || !pairing::valid_pin(&pin) {
             return Err(NETWORK_ERROR);
         }
-        show_pin(pin);
+        notify(PairUpdate::Pin(pin));
         response = time::timeout(
             pairing::LIFETIME + Duration::from_secs(5),
             pairing::receive(&mut socket),
@@ -265,11 +298,11 @@ async fn pair_session(
         Response::Paired { peer, ticket } if pairing::decode_ticket(&ticket).is_some() => {
             let key = pairing::shared_key(private, peer).map_err(|_| "设备配对失败，请重试。")?;
             Ok(PairUpdate::Paired {
-                address: address.to_owned(),
+                address: address.to_string(),
                 code: encode_key(&key),
                 slot,
                 connection: Connection {
-                    certificate: certificate.to_owned(),
+                    certificate,
                     ticket,
                 },
             })

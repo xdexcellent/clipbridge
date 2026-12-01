@@ -251,6 +251,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", RelayIdentity::read(Path::new(path))?.public_certificate());
             return Ok(());
         }
+        [command, path] if command == "--direct-fingerprint" => {
+            println!("{}", RelayIdentity::read(Path::new(path))?.fingerprint());
+            return Ok(());
+        }
         [command, ..] if command == "--new-pair" && args.len() <= 2 => {
             let key = new_pairing();
             let code = if let Some(path) = args.get(1) {
@@ -264,7 +268,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         [] => {}
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput,
-            "usage: clipbridge-relay [--new-pair [identity] | --init-direct identity | --direct-pair identity | --direct-cert identity]").into()),
+            "usage: clipbridge-relay [--new-pair [identity] | --init-direct identity | --direct-pair identity | --direct-cert identity | --direct-fingerprint identity]").into()),
     }
     let token = env::var("CLIPBRIDGE_TOKEN")?;
     if pairing_key(&token).is_none() {

@@ -2,15 +2,27 @@ use crate::pairing_key;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rcgen::{generate_simple_self_signed, CertifiedKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
+    net::SocketAddr,
     path::Path,
     sync::Arc,
 };
+use tokio::net::TcpStream;
 use tokio_rustls::rustls::{
-    pki_types::{CertificateDer, PrivatePkcs8KeyDer},
-    ClientConfig, RootCertStore, ServerConfig,
+    client::{
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        WebPkiServerVerifier,
+    },
+    crypto::{
+        ring::default_provider, verify_tls12_signature, verify_tls13_signature,
+        WebPkiSupportedAlgorithms,
+    },
+    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
+    CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, ServerConfig,
+    SignatureScheme,
 };
 
 pub const TLS_NAME: &str = "relay.clipbridge.invalid";
@@ -57,6 +69,10 @@ impl RelayIdentity {
         URL_SAFE_NO_PAD.encode(&self.certificate)
     }
 
+    pub fn fingerprint(&self) -> String {
+        fingerprint_bytes(&self.certificate)
+    }
+
     pub fn pairing_signer(&self) -> ring::hmac::Key {
         let mut key = [0; 32];
         hkdf::Hkdf::<sha2::Sha256>::new(None, &self.private_key)
@@ -91,11 +107,25 @@ impl RelayIdentity {
 }
 
 pub fn client_config(code: &str) -> Option<([u8; 32], Arc<ClientConfig>)> {
-    let (key, certificate) = code.trim().strip_prefix(PREFIX)?.split_once('.')?;
+    let (key, certificate) = split_code(code)?;
     Some((pairing_key(key)?, certificate_config(certificate)?))
 }
 
+pub fn split_code(code: &str) -> Option<(&str, &str)> {
+    code.trim().strip_prefix(PREFIX)?.split_once('.')
+}
+
 pub fn certificate_config(certificate: &str) -> Option<Arc<ClientConfig>> {
+    let certificate = decode_certificate(certificate)?;
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(certificate)).ok()?;
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Some(Arc::new(config))
+}
+
+fn decode_certificate(certificate: &str) -> Option<Vec<u8>> {
     if certificate.len() > MAX_CERT_BYTES.div_ceil(3) * 4 {
         return None;
     }
@@ -103,10 +133,84 @@ pub fn certificate_config(certificate: &str) -> Option<Arc<ClientConfig>> {
     if certificate.len() > MAX_CERT_BYTES {
         return None;
     }
-    let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(certificate)).ok()?;
+    Some(certificate)
+}
+
+pub fn fingerprint(certificate: &str) -> Option<String> {
+    Some(fingerprint_bytes(&decode_certificate(certificate)?))
+}
+
+fn fingerprint_bytes(certificate: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(certificate))
+}
+
+// This connection only reads the relay certificate. No pairing or sync data
+// may be sent until the user verifies the fingerprint and we reconnect pinned.
+pub async fn probe_certificate(address: SocketAddr) -> io::Result<String> {
+    let algorithms = default_provider().signature_verification_algorithms;
     let config = ClientConfig::builder()
-        .with_root_certificates(roots)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(RelayCertificateProbe(algorithms)))
         .with_no_client_auth();
-    Some(Arc::new(config))
+    let socket = TcpStream::connect(address).await?;
+    socket.set_nodelay(true)?;
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(
+            ServerName::try_from(TLS_NAME).expect("static TLS name"),
+            socket,
+        )
+        .await?;
+    let certificate = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certificates| certificates.first())
+        .ok_or_else(|| io::Error::other("relay did not provide a certificate"))?;
+    Ok(URL_SAFE_NO_PAD.encode(certificate))
+}
+
+#[derive(Debug)]
+struct RelayCertificateProbe(WebPkiSupportedAlgorithms);
+
+impl ServerCertVerifier for RelayCertificateProbe {
+    fn verify_server_cert(
+        &self,
+        certificate: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        if !intermediates.is_empty() || certificate.len() > MAX_CERT_BYTES {
+            return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
+        }
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone())?;
+        let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        verifier.verify_server_cert(certificate, intermediates, server_name, ocsp, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(message, certificate, signature, &self.0)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(message, certificate, signature, &self.0)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
+    }
 }

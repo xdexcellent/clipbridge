@@ -33,7 +33,7 @@ SetCompressor /SOLID lzma
 !define MUI_HEADERIMAGE_BITMAP "..\assets\header.bmp"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "..\assets\wizard.bmp"
 !define MUI_WELCOMEPAGE_TITLE "安装 ClipBridge"
-!define MUI_WELCOMEPAGE_TEXT "ClipBridge 让两台电脑共享剪贴板，也能发送文件。$\r$\n$\r$\n首次使用时，在一台电脑上生成配对码，再到另一台电脑输入 6 位数字。配对后会自动重连。$\r$\n$\r$\n点击「下一步」选择安装位置。"
+!define MUI_WELCOMEPAGE_TEXT "ClipBridge 让两台电脑共享剪贴板，也能发送文件。$\r$\n$\r$\n首次使用时，在两台电脑上填写同一个中转地址，再用 6 位数字完成配对。之后会自动重连。$\r$\n$\r$\n点击「下一步」选择安装位置。"
 !define MUI_FINISHPAGE_TITLE "ClipBridge 已安装"
 !define MUI_FINISHPAGE_TEXT "打开 ClipBridge 连接两台电脑。同步状态、剪贴板历史和发送文件功能都可以从系统托盘访问。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\ClipBridge.exe"

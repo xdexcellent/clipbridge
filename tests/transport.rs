@@ -101,7 +101,17 @@ fn numeric_pairing_is_single_use_and_reconnects_after_relay_restart() {
         .build()
         .unwrap();
     let (key, ticket_a, ticket_b) = runtime.block_on(async {
-        let identity = direct::certificate_config(&certificate).unwrap();
+        let discovered =
+            tokio::time::timeout(Duration::from_secs(3), direct::probe_certificate(address))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(discovered, certificate);
+        assert_eq!(
+            direct::fingerprint(&discovered).unwrap(),
+            RelayIdentity::read(&identity_path).unwrap().fingerprint()
+        );
+        let identity = direct::certificate_config(&discovered).unwrap();
         let mut host = pairing_socket(address, identity.clone()).await;
         let mut joiner = pairing_socket(address, identity.clone()).await;
         let (private_a, public_a) = pairing::keypair().unwrap();
