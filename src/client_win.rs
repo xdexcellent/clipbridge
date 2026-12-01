@@ -20,8 +20,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::{
-        CreateDIBSection, DeleteObject, GetStockObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        COLOR_WINDOW, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HBITMAP,
+        BeginPaint, CreateDIBSection, DeleteObject, EndPaint, GetStockObject, InvalidateRect,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLOR_WINDOW, DEFAULT_GUI_FONT, DIB_RGB_COLORS,
+        HBITMAP, PAINTSTRUCT,
     },
     System::{
         DataExchange::*,
@@ -30,8 +31,14 @@ use windows_sys::Win32::{
         Registry::*,
         Threading::CreateMutexW,
     },
-    UI::{Controls::Dialogs::*, Shell::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::{Dialogs::*, DRAWITEMSTRUCT},
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
 };
+
+mod ui;
 
 const TRAY: u32 = WM_APP + 1;
 const CF_DIB: u32 = 8;
@@ -57,6 +64,7 @@ const PREVIEW_HEIGHT: usize = 20;
 
 struct App {
     hwnd: HWND,
+    panel: HWND,
     data: PathBuf,
     config: Config,
     net: Option<Network>,
@@ -110,7 +118,7 @@ unsafe fn launch() -> io::Result<()> {
 unsafe fn run_window(data: PathBuf) -> io::Result<()> {
     let instance = GetModuleHandleW(null());
     let class_name = wide("ClipBridgeDesktopWindow");
-    let icon = LoadIconW(null_mut(), IDI_APPLICATION);
+    let icon = ui::app_icon(32, false);
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
@@ -126,12 +134,12 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
     let hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW,
         class_name.as_ptr(),
-        wide("ClipBridge 设置").as_ptr(),
+        wide("ClipBridge · 连接设置").as_ptr(),
         WS_CAPTION | WS_SYSMENU,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        505,
-        272,
+        512,
+        482,
         null_mut(),
         null_mut(),
         instance,
@@ -154,6 +162,7 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
 
     let app = Box::new(RefCell::new(App {
         hwnd,
+        panel: null_mut(),
         data,
         config,
         history,
@@ -228,6 +237,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     if msg == TRAY {
         if l as u32 == WM_LBUTTONUP || l as u32 == WM_RBUTTONUP {
             let left = l as u32 == WM_LBUTTONUP;
+            if left {
+                let existing = app.borrow().panel;
+                let panel = ui::show_panel(hwnd, existing);
+                if !panel.is_null() {
+                    app.borrow_mut().panel = panel;
+                    return 0;
+                }
+            }
             let menu = app
                 .try_borrow()
                 .ok()
@@ -255,6 +272,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 Some(event) => {
                     if let Ok(mut app) = app.try_borrow_mut() {
                         app.on_event(event);
+                        app.refresh_panel();
                     }
                 }
                 None => break,
@@ -266,8 +284,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_CLIPBOARDUPDATE | WM_TIMER => {
             if let Ok(mut app) = app.try_borrow_mut() {
                 app.capture();
+                app.refresh_panel();
             }
             0
+        }
+        WM_PAINT => {
+            let mut paint: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(hwnd, &mut paint);
+            ui::paint_settings(hwnd, dc);
+            EndPaint(hwnd, &paint);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => ui::background(hwnd, w as _, l as _),
+        WM_DRAWITEM if w == SETTINGS_SAVE || w == SETTINGS_CANCEL => {
+            ui::draw_settings_button(&*(l as *const DRAWITEMSTRUCT));
+            1
         }
         WM_COMMAND => {
             match w & 0xffff {
@@ -295,6 +327,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 }
 
 impl App {
+    fn refresh_panel(&self) {
+        unsafe {
+            if !self.panel.is_null() && IsWindowVisible(self.panel) != 0 {
+                InvalidateRect(self.panel, null(), 0);
+            }
+        }
+    }
+
     fn status(&mut self, status: &str) {
         self.status = status.to_owned();
         unsafe {
@@ -739,7 +779,7 @@ unsafe fn tray_icon(hwnd: HWND, action: u32, tip: &str) -> bool {
         uID: 1,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: TRAY,
-        hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+        hIcon: ui::app_icon(GetSystemMetrics(SM_CXSMICON), true),
         ..zeroed()
     };
     fill_wide(&mut icon.szTip, tip);
@@ -1008,40 +1048,40 @@ unsafe fn receive_offer(hwnd: HWND, app: &RefCell<App>, id: u64, name: String, s
 
 unsafe fn show_settings(hwnd: HWND, config: &Config) {
     if GetDlgItem(hwnd, EDIT_URL).is_null() {
-        control(hwnd, "STATIC", "中转地址", 0, 16, 17, 80, 20, 0);
+        control(hwnd, "STATIC", "中转地址", 0, 39, 136, 420, 20, 0);
         control(
             hwnd,
             "EDIT",
             "",
             WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            110,
-            14,
-            358,
-            24,
+            39,
+            160,
+            416,
+            31,
             EDIT_URL,
         );
-        control(hwnd, "STATIC", "配对码", 0, 16, 54, 80, 20, 0);
+        control(hwnd, "STATIC", "配对码", 0, 39, 205, 420, 20, 0);
         control(
             hwnd,
             "EDIT",
             "",
             WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL | ES_PASSWORD) as u32,
-            110,
-            50,
-            358,
-            24,
+            39,
+            229,
+            416,
+            31,
             EDIT_KEY,
         );
-        control(hwnd, "STATIC", "设备", 0, 16, 90, 80, 20, 0);
+        control(hwnd, "STATIC", "设备编号", 0, 39, 280, 98, 20, 0);
         control(
             hwnd,
             "EDIT",
             "",
             WS_BORDER | WS_TABSTOP | ES_UPPERCASE as u32,
-            110,
-            86,
-            48,
-            24,
+            39,
+            304,
+            58,
+            29,
             EDIT_SLOT,
         );
         control(
@@ -1049,9 +1089,9 @@ unsafe fn show_settings(hwnd: HWND, config: &Config) {
             "STATIC",
             "一台填 A，另一台填 B",
             0,
-            170,
-            90,
-            285,
+            109,
+            309,
+            136,
             20,
             0,
         );
@@ -1060,44 +1100,44 @@ unsafe fn show_settings(hwnd: HWND, config: &Config) {
             "BUTTON",
             "登录 Windows 后自动启动",
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-            110,
-            123,
-            285,
-            25,
+            254,
+            303,
+            201,
+            28,
             EDIT_STARTUP,
         );
         control(
             hwnd,
             "STATIC",
-            "直接连接填写服务器 IP:端口 和服务器生成的配对码。",
+            "公网 IP 直连请填写 IP:端口 和 CB2. 开头的配对码。",
             0,
-            16,
-            160,
-            452,
             23,
+            366,
+            457,
+            20,
             0,
-        );
-        control(
-            hwnd,
-            "BUTTON",
-            "保存",
-            WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-            294,
-            191,
-            80,
-            28,
-            SETTINGS_SAVE as i32,
         );
         control(
             hwnd,
             "BUTTON",
             "取消",
-            WS_TABSTOP,
-            388,
-            191,
-            80,
-            28,
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            260,
+            412,
+            98,
+            34,
             SETTINGS_CANCEL as i32,
+        );
+        control(
+            hwnd,
+            "BUTTON",
+            "保存连接",
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            369,
+            412,
+            110,
+            34,
+            SETTINGS_SAVE as i32,
         );
     }
     SetDlgItemTextW(hwnd, EDIT_URL, wide(&config.address).as_ptr());

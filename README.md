@@ -35,6 +35,14 @@ cargo build --locked --release --bin clipbridge
 
 可将生成的 `clipbridge.exe` 复制到另一台 Windows 电脑。若移动了已启用登录自启的程序，请在新位置运行并重新保存自启设置。
 
+### Windows 安装包
+
+编译客户端后，可以用 NSIS 打包当前用户安装向导。安装向导在开始菜单添加 ClipBridge，并在 Windows 已安装应用中提供卸载入口。卸载时可保留本机配对信息和历史记录，便于重新安装。
+
+```powershell
+makensis /INPUTCHARSET UTF8 "/DCLIENT=$(Resolve-Path target\release\clipbridge.exe)" installer\ClipBridge.nsi
+```
+
 ## Linux 中转部署
 
 以下步骤适用于使用 systemd 的 Linux 主机，需要 Git、Rust stable 和本机 C 链接器。
