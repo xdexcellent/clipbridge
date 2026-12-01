@@ -2,6 +2,8 @@
 
 ClipBridge 是一个轻量的 Windows 托盘工具，用于在两台电脑之间同步剪贴板和发送文件。两台电脑连到同一个自托管中转服务后，即使不在同一个局域网，也可以在一台电脑上复制，在另一台直接按 `Ctrl+V`。
 
+![ClipBridge Windows 连接设置](docs/images/connection-settings.png)
+
 ## 功能
 
 - **同步文字和图片**。双向同步，收到的内容自动写入 Windows 剪贴板。
@@ -11,9 +13,9 @@ ClipBridge 是一个轻量的 Windows 托盘工具，用于在两台电脑之间
 
 ## 快速开始
 
-在两台 Windows 电脑上运行 `clipbridge.exe`，在一台双方都可访问的主机上运行 `clipbridge-relay`。下文提供客户端构建和中转部署命令。
+先在一台双方都能访问的主机上部署中转，再在两台 Windows 电脑上运行客户端。右键点击托盘图标即可打开连接设置。
 
-运行 `clipbridge-relay --new-pair` 生成配对信息。两项输出分别用于设备配对和中转身份验证。
+使用公网 IP 直连时，按下文生成中转身份，再运行 `clipbridge-relay --new-pair <身份文件路径>` 获取配对信息。两项输出分别用于设备配对和中转身份验证。
 
 | 输出 | 填写位置 |
 | --- | --- |
@@ -27,8 +29,8 @@ ClipBridge 是一个轻量的 Windows 托盘工具，用于在两台电脑之间
 需要 Git、Rust stable 和与 Rust 工具链匹配的链接器。使用 MSVC 工具链时，可安装包含 C++ 构建工具和 Windows SDK 的 Visual Studio Build Tools。
 
 ```powershell
-git clone https://github.com/xdexcellent/clipbridge.git
-cd clipbridge
+git clone https://github.com/xdexcellent/clipbridge.git ClipBridge-src
+cd ClipBridge-src
 cargo build --locked --release --bin clipbridge
 .\target\release\clipbridge.exe
 ```
@@ -37,7 +39,7 @@ cargo build --locked --release --bin clipbridge
 
 ### Windows 安装包
 
-编译客户端后，可以用 NSIS 打包当前用户安装向导。安装向导在开始菜单添加 ClipBridge，并在 Windows 已安装应用中提供卸载入口。卸载时可保留本机配对信息和历史记录，便于重新安装。
+编译客户端后，可以用 NSIS 打包当前用户安装向导。安装目录可在向导中选择。安装向导在开始菜单添加 ClipBridge，并在 Windows 已安装应用中提供卸载入口。卸载时可保留本机配对信息和历史记录，便于重新安装。
 
 ```powershell
 makensis /INPUTCHARSET UTF8 "/DCLIENT=$(Resolve-Path target\release\clipbridge.exe)" installer\ClipBridge.nsi
