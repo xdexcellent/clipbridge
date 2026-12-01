@@ -1,16 +1,19 @@
-use clipbridge::{new_pairing, pairing_key, relay_token, socket_config};
+use clipbridge::{direct::RelayIdentity, new_pairing, pairing_key, relay_token, socket_config};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     env, io,
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
     sync::mpsc,
     time::{self, Instant},
 };
+use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::{
     accept_hdr_async_with_config,
     tungstenite::{
@@ -79,8 +82,7 @@ impl Drop for SocketLease {
     }
 }
 
-async fn handle(stream: TcpStream, relay: Arc<Relay>) {
-    let _ = stream.set_nodelay(true);
+async fn handle(stream: impl AsyncRead + AsyncWrite + Unpin, relay: Arc<Relay>) {
     let (tx, mut rx) = mpsc::channel::<Bytes>(4);
     let mut lease = None;
     let handshake = accept_hdr_async_with_config(
@@ -155,16 +157,62 @@ async fn handle(stream: TcpStream, relay: Arc<Relay>) {
     tokio::select! { _ = writer => {}, _ = reader => {} }
 }
 
+async fn run_listener(
+    listener: TcpListener,
+    relay: Arc<Relay>,
+    tls: Option<TlsAcceptor>,
+    capacity: Arc<tokio::sync::Semaphore>,
+) -> io::Result<()> {
+    loop {
+        let (socket, _) = listener.accept().await?;
+        if let Ok(permit) = capacity.clone().try_acquire_owned() {
+            let relay = relay.clone();
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = socket.set_nodelay(true);
+                if let Some(acceptor) = tls {
+                    if let Ok(Ok(stream)) =
+                        time::timeout(Duration::from_secs(5), acceptor.accept(socket)).await
+                    {
+                        handle(stream, relay).await;
+                    }
+                } else {
+                    handle(socket, relay).await;
+                }
+            });
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if env::args().nth(1).as_deref() == Some("--new-pair") {
-        let code = new_pairing();
-        println!("Pairing code (clients only): {code}");
-        println!(
-            "CLIPBRIDGE_TOKEN={}",
-            relay_token(&pairing_key(&code).expect("generated key"))
-        );
-        return Ok(());
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [command, path] if command == "--init-direct" => {
+            RelayIdentity::create(Path::new(path))?;
+            return Ok(());
+        }
+        [command, path] if command == "--direct-pair" => {
+            let mut code = String::new();
+            io::stdin().read_line(&mut code)?;
+            println!("{}", RelayIdentity::read(Path::new(path))?.pairing_code(&code)?);
+            return Ok(());
+        }
+        [command, ..] if command == "--new-pair" && args.len() <= 2 => {
+            let key = new_pairing();
+            let code = if let Some(path) = args.get(1) {
+                RelayIdentity::read(Path::new(path))?.pairing_code(&key)?
+            } else {
+                key.clone()
+            };
+            println!("Pairing code (clients only): {code}");
+            println!("CLIPBRIDGE_TOKEN={}", relay_token(&pairing_key(&key).expect("generated key")));
+            return Ok(());
+        }
+        [] => {}
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "usage: clipbridge-relay [--new-pair [identity] | --init-direct identity | --direct-pair identity]").into()),
     }
     let token = env::var("CLIPBRIDGE_TOKEN")?;
     if pairing_key(&token).is_none() {
@@ -187,14 +235,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let capacity = Arc::new(tokio::sync::Semaphore::new(32));
     println!("ClipBridge listening on {listen}");
-    loop {
-        let (socket, _) = listener.accept().await?;
-        if let Ok(permit) = capacity.clone().try_acquire_owned() {
-            let relay = relay.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                handle(socket, relay).await;
-            });
-        }
+    if let Some(address) = env::var_os("CLIPBRIDGE_DIRECT_LISTEN") {
+        let address = address
+            .into_string()
+            .map_err(|_| io::Error::other("invalid direct listen address"))?;
+        let identity = env::var_os("CLIPBRIDGE_DIRECT_IDENTITY")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                env::var_os("CREDENTIALS_DIRECTORY")
+                    .map(|directory| std::path::PathBuf::from(directory).join("clipbridge-direct"))
+            })
+            .ok_or_else(|| io::Error::other("direct listener requires a relay identity"))?;
+        let tls = TlsAcceptor::from(RelayIdentity::read(&identity)?.server_config()?);
+        let direct = TcpListener::bind(&address).await?;
+        println!("ClipBridge TLS listening on {address}");
+        tokio::try_join!(
+            run_listener(listener, relay.clone(), None, capacity.clone()),
+            run_listener(direct, relay, Some(tls), capacity)
+        )?;
+    } else {
+        run_listener(listener, relay, None, capacity).await?;
     }
+    Ok(())
 }

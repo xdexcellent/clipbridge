@@ -5,18 +5,22 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
+    net::SocketAddr,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{mpsc::SyncSender, Arc},
     time::Duration,
 };
 use tokio::{
+    net::TcpStream,
     sync::mpsc,
     time::{self, Instant},
 };
+use tokio_rustls::rustls::ClientConfig;
 use tokio_tungstenite::{
-    connect_async_with_config,
+    client_async_tls_with_config, connect_async_with_config,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Bytes, Message},
+    Connector,
 };
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -86,7 +90,38 @@ impl Drop for Network {
     }
 }
 
-pub fn start(url: String, key: [u8; 32], slot: usize, notify: Notify) -> Network {
+pub enum Endpoint {
+    WebSocket(String),
+    Direct {
+        address: SocketAddr,
+        identity: Arc<ClientConfig>,
+    },
+}
+
+pub fn endpoint(address: &str, code: &str) -> Option<(Endpoint, [u8; 32])> {
+    if let Ok(address) = address.parse::<SocketAddr>() {
+        if address.port() == 0 {
+            return None;
+        }
+        let (key, identity) = direct::client_config(code)?;
+        return Some((Endpoint::Direct { address, identity }, key));
+    }
+    let uri = address
+        .parse::<tokio_tungstenite::tungstenite::http::Uri>()
+        .ok()?;
+    let host = uri.host()?;
+    if uri.path() != "/" || uri.query().is_some() || address.contains('@') {
+        return None;
+    }
+    match uri.scheme_str() {
+        Some("wss") => {}
+        Some("ws") if matches!(host, "127.0.0.1" | "localhost" | "[::1]") => {}
+        _ => return None,
+    }
+    Some((Endpoint::WebSocket(address.to_owned()), pairing_key(code)?))
+}
+
+pub fn start(endpoint: Endpoint, key: [u8; 32], slot: usize, notify: Notify) -> Network {
     let (control, control_rx) = mpsc::channel(8);
     let (bulk, bulk_rx) = mpsc::channel(2);
     let (shutdown, done) = tokio::sync::oneshot::channel();
@@ -100,7 +135,7 @@ pub fn start(url: String, key: [u8; 32], slot: usize, notify: Notify) -> Network
         };
         runtime.block_on(async move {
             let settings = Arc::new(Settings {
-                url,
+                endpoint,
                 key,
                 slot,
                 notify,
@@ -120,7 +155,7 @@ pub fn start(url: String, key: [u8; 32], slot: usize, notify: Notify) -> Network
 }
 
 struct Settings {
-    url: String,
+    endpoint: Endpoint,
     key: [u8; 32],
     slot: usize,
     notify: Notify,
@@ -131,20 +166,37 @@ type Socket =
 
 async fn connect(settings: &Settings, lane: &str) -> Option<Socket> {
     let slot = if settings.slot == 0 { "A" } else { "B" };
-    let mut request = format!("{}/{lane}/{slot}", settings.url)
-        .into_client_request()
-        .ok()?;
+    let url = match &settings.endpoint {
+        Endpoint::WebSocket(url) => format!("{url}/{lane}/{slot}"),
+        Endpoint::Direct { .. } => format!("wss://{}/{lane}/{slot}", direct::TLS_NAME),
+    };
+    let mut request = url.into_client_request().ok()?;
     request.headers_mut().insert(
         "authorization",
         HeaderValue::from_str(&format!("Bearer {}", relay_token(&settings.key))).ok()?,
     );
-    let (socket, _) = time::timeout(
-        Duration::from_secs(8),
-        connect_async_with_config(request, Some(socket_config()), true),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let handshake = async {
+        match &settings.endpoint {
+            Endpoint::WebSocket(_) => {
+                connect_async_with_config(request, Some(socket_config()), true).await
+            }
+            Endpoint::Direct { address, identity } => {
+                let stream = TcpStream::connect(address).await?;
+                stream.set_nodelay(true)?;
+                client_async_tls_with_config(
+                    request,
+                    stream,
+                    Some(socket_config()),
+                    Some(Connector::Rustls(identity.clone())),
+                )
+                .await
+            }
+        }
+    };
+    let (socket, _) = time::timeout(Duration::from_secs(8), handshake)
+        .await
+        .ok()?
+        .ok()?;
     Some(socket)
 }
 

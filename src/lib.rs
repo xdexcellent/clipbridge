@@ -8,6 +8,8 @@ use rand::{rngs::OsRng, RngCore};
 use sha2::Sha256;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
+pub mod direct;
+
 pub const TEXT_MAX: usize = 64 * 1024;
 pub const CHUNK: usize = 64 * 1024;
 pub const FRAME_MAX: usize = CHUNK + 1024;

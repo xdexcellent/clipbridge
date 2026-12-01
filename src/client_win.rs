@@ -3,7 +3,7 @@ use crate::{
     client_store::{self as store, Config, Disk, Entry},
 };
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
-use clipbridge::{packet, pairing_key, ACK, IMAGE_MAX, TEXT, TEXT_MAX};
+use clipbridge::{packet, ACK, IMAGE_MAX, TEXT, TEXT_MAX};
 use rand::{rngs::OsRng, RngCore};
 use std::{
     cell::RefCell,
@@ -310,9 +310,11 @@ impl App {
             self.status("同步已暂停");
             return;
         }
-        if let Some(key) = pairing_key(&self.config.code).filter(|_| self.config.slot <= 1) {
+        if let Some((endpoint, key)) =
+            net::endpoint(&self.config.address, &self.config.code).filter(|_| self.config.slot <= 1)
+        {
             self.net = Some(net::start(
-                self.config.address.clone(),
+                endpoint,
                 key,
                 self.config.slot,
                 Notify {
@@ -1067,7 +1069,7 @@ unsafe fn show_settings(hwnd: HWND, config: &Config) {
         control(
             hwnd,
             "STATIC",
-            "公网中转使用 wss:// 地址，配对码仅填写在两台电脑。",
+            "直接连接填写服务器 IP:端口 和服务器生成的配对码。",
             0,
             16,
             160,
@@ -1168,12 +1170,10 @@ unsafe fn save_settings(hwnd: HWND, app: &RefCell<App>) {
             return;
         }
     };
-    if !(address.is_empty() && code.is_empty())
-        && !(valid_address(&address) && pairing_key(&code).is_some())
-    {
+    if !(address.is_empty() && code.is_empty()) && net::endpoint(&address, &code).is_none() {
         say(
             hwnd,
-            "请填写有效的中转地址和配对码。本机测试可使用 ws://127.0.0.1:8787。",
+            "请填写有效的中转地址和配对码。IP:端口 直接连接需要 CB2. 开头的配对码。",
             MB_ICONWARNING,
         );
         return;
@@ -1202,24 +1202,6 @@ unsafe fn save_settings(hwnd: HWND, app: &RefCell<App>) {
         app.reconnect();
     }
     ShowWindow(hwnd, SW_HIDE);
-}
-
-fn valid_address(address: &str) -> bool {
-    use tokio_tungstenite::tungstenite::http::Uri;
-    let Ok(uri) = address.parse::<Uri>() else {
-        return false;
-    };
-    let Some(host) = uri.host() else {
-        return false;
-    };
-    uri.path() == "/"
-        && uri.query().is_none()
-        && !address.contains('@')
-        && match uri.scheme_str() {
-            Some("wss") => true,
-            Some("ws") => matches!(host, "127.0.0.1" | "localhost" | "[::1]"),
-            _ => false,
-        }
 }
 
 unsafe fn startup_enabled() -> bool {

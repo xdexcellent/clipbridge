@@ -5,7 +5,7 @@
 mod client_net;
 
 use client_net::{Bulk, Event, Notify};
-use clipbridge::{new_pairing, packet, pairing_key, relay_token, ACK, TEXT};
+use clipbridge::{direct::RelayIdentity, new_pairing, packet, pairing_key, relay_token, ACK, TEXT};
 use std::{
     fs,
     net::{TcpListener, TcpStream},
@@ -27,7 +27,7 @@ impl Drop for Relay {
 struct TestFiles(PathBuf);
 impl Drop for TestFiles {
     fn drop(&mut self) {
-        for name in ["source.bin", "received.bin"] {
+        for name in ["source.bin", "received.bin", "identity.json", "other.json"] {
             let _ = fs::remove_file(self.0.join(name));
         }
         let _ = fs::remove_dir(&self.0);
@@ -52,29 +52,76 @@ fn wait<T>(
 
 #[test]
 fn transfers_picture_and_file_while_text_uses_its_own_connection() {
+    check_transfer(false);
+}
+
+#[test]
+fn direct_relay_authenticates_identity_and_transfers_over_ip() {
+    check_transfer(true);
+}
+
+fn check_transfer(direct: bool) {
+    let root = std::env::var_os("CLIPBRIDGE_TEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = TestFiles(root.join(format!("clipbridge-test-{}-{direct}", std::process::id())));
+    fs::create_dir(&root.0).unwrap();
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     drop(socket);
-    let key = pairing_key(&new_pairing()).unwrap();
-    let _relay = Relay(
-        Command::new(env!("CARGO_BIN_EXE_clipbridge-relay"))
-            .env("CLIPBRIDGE_LISTEN", address.to_string())
-            .env("CLIPBRIDGE_TOKEN", relay_token(&key))
-            .env("CLIPBRIDGE_BULK_BPS", "3000000")
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let code = new_pairing();
+    let key = pairing_key(&code).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_clipbridge-relay"));
+    command
+        .env("CLIPBRIDGE_TOKEN", relay_token(&key))
+        .env("CLIPBRIDGE_BULK_BPS", "3000000")
+        .stdout(Stdio::null());
+    let (endpoint, code) = if direct {
+        let identity_path = root.0.join("identity.json");
+        RelayIdentity::create(&identity_path).unwrap();
+        let identity = RelayIdentity::read(&identity_path).unwrap();
+        command
+            .env("CLIPBRIDGE_LISTEN", "127.0.0.1:0")
+            .env("CLIPBRIDGE_DIRECT_LISTEN", address.to_string())
+            .env("CLIPBRIDGE_DIRECT_IDENTITY", &identity_path);
+        (address.to_string(), identity.pairing_code(&code).unwrap())
+    } else {
+        command.env("CLIPBRIDGE_LISTEN", address.to_string());
+        (format!("ws://{address}"), code)
+    };
+    let _relay = Relay(command.spawn().unwrap());
     let start = Instant::now();
     while TcpStream::connect(address).is_err() {
         assert!(start.elapsed() < Duration::from_secs(5));
         thread::sleep(Duration::from_millis(25));
     }
+    if direct {
+        let wrong_path = root.0.join("other.json");
+        RelayIdentity::create(&wrong_path).unwrap();
+        let wrong = RelayIdentity::read(&wrong_path)
+            .unwrap()
+            .pairing_code(&new_pairing())
+            .unwrap();
+        let (_, config) = clipbridge::direct::client_config(&wrong).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let connector = tokio_rustls::TlsConnector::from(config);
+            let name =
+                tokio_rustls::rustls::pki_types::ServerName::try_from(clipbridge::direct::TLS_NAME)
+                    .unwrap();
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let result = connector.connect(name, stream).await;
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        });
+    }
     let (out_a, in_a) = mpsc::sync_channel(64);
     let (out_b, in_b) = mpsc::sync_channel(64);
     let a = client_net::start(
-        format!("ws://{address}"),
-        key,
+        client_net::endpoint(&endpoint, &code).unwrap().0,
+        client_net::endpoint(&endpoint, &code).unwrap().1,
         0,
         Notify {
             tx: out_a,
@@ -82,7 +129,7 @@ fn transfers_picture_and_file_while_text_uses_its_own_connection() {
         },
     );
     let b = client_net::start(
-        format!("ws://{address}"),
+        client_net::endpoint(&endpoint, &code).unwrap().0,
         key,
         1,
         Notify {
@@ -108,11 +155,6 @@ fn transfers_picture_and_file_while_text_uses_its_own_connection() {
     });
     assert_eq!(received, image);
 
-    let root = std::env::var_os("CLIPBRIDGE_TEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let root = TestFiles(root.join(format!("clipbridge-test-{}", std::process::id())));
-    fs::create_dir(&root.0).unwrap();
     let source = root.0.join("source.bin");
     let target = root.0.join("received.bin");
     let file: Vec<u8> = (0..1_048_576).map(|i| (i % 253) as u8).collect();

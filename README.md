@@ -20,7 +20,7 @@ ClipBridge 是一个轻量的 Windows 托盘工具，用于在两台电脑之间
 | `Pairing code` | 两台 Windows 客户端的配对码 |
 | `CLIPBRIDGE_TOKEN` | 中转服务的环境配置 |
 
-在两台客户端的托盘设置中填入相同的中转地址（例如 `wss://clip.example.com`）和配对码，设备分别选 **A** 和 **B**。保存后，在 A 上复制一段文字，再到 B 上按 `Ctrl+V`。B 成功写入剪贴板后，A 的托盘提示会显示收到回执所用的时间。
+在两台客户端的托盘设置中填入相同的中转地址和配对码，设备分别选 **A** 和 **B**。公网 IP 直连填写 `IP:端口` 和 `CB2.` 开头的配对码。通过反向代理连接时，填写 `wss://clip.example.com` 和原格式配对码。保存后，在 A 上复制一段文字，再到 B 上按 `Ctrl+V`。B 成功写入剪贴板后，A 的托盘提示会显示收到回执所用的时间。
 
 ## Windows 客户端构建
 
@@ -37,21 +37,50 @@ cargo build --locked --release --bin clipbridge
 
 ## Linux 中转部署
 
-以下步骤适用于使用 systemd 的 Linux 主机，需要 Git、Rust stable 和本机 C 链接器。示例使用域名和 Caddy 提供加密入口，也可以使用已有的 HTTPS 反向代理。
+以下步骤适用于使用 systemd 的 Linux 主机，需要 Git、Rust stable 和本机 C 链接器。
 
-### 构建中转并生成配对信息
+### 构建中转
 
 ```sh
 git clone https://github.com/xdexcellent/clipbridge.git
 cd clipbridge
 cargo build --locked --release --bin clipbridge-relay
 sudo install -m 0755 target/release/clipbridge-relay /usr/local/bin/clipbridge-relay
-/usr/local/bin/clipbridge-relay --new-pair
+```
+
+### 公网 IP 直连
+
+在启动服务前生成中转身份，并使用 systemd 凭据功能把身份文件交给服务进程。以下示例使用 TCP `8788`，在服务器和云防火墙放行对应端口后，两台客户端填 `公网IP:8788`。应用自动建立加密连接，并用配对码内的服务器身份验证中转。
+
+```sh
+sudo install -d -m 0700 /etc/clipbridge
+sudo /usr/local/bin/clipbridge-relay --init-direct /etc/clipbridge/direct.json
+sudo mkdir -p /etc/systemd/system/clipbridge.service.d
+sudo tee /etc/systemd/system/clipbridge.service.d/direct.conf >/dev/null <<'EOF'
+[Service]
+LoadCredential=clipbridge-direct:/etc/clipbridge/direct.json
+Environment=CLIPBRIDGE_DIRECT_LISTEN=0.0.0.0:8788
+EOF
+```
+
+首次部署时可以运行以下命令，一次输出直连配对码和中转令牌。选用这一对值填客户端和服务端。
+
+```sh
+sudo /usr/local/bin/clipbridge-relay --new-pair /etc/clipbridge/direct.json
+```
+
+已有部署可以直接转换原配对码，继续使用原服务端令牌。以下输入步骤在 Bash 中执行。
+
+```bash
+read -rs -p '原配对码：' clipbridge_pair
+printf '\n'
+printf '%s\n' "$clipbridge_pair" | sudo /usr/local/bin/clipbridge-relay --direct-pair /etc/clipbridge/direct.json
+unset clipbridge_pair
 ```
 
 ### 配置并启动服务
 
-创建环境文件，将生成的完整中转令牌填入 `CLIPBRIDGE_TOKEN`。
+如果只使用 HTTPS 反向代理，在首次部署时运行 `clipbridge-relay --new-pair` 生成配对信息。创建环境文件，将生成的完整中转令牌填入 `CLIPBRIDGE_TOKEN`。已有的中转令牌可以继续使用。
 
 ```sh
 sudo touch /etc/clipbridge.env
@@ -73,9 +102,12 @@ CLIPBRIDGE_TOKEN=replace-with-generated-token
 ```sh
 sudo install -m 0644 deploy/clipbridge.service /etc/systemd/system/clipbridge.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now clipbridge.service
+sudo systemctl enable clipbridge.service
+sudo systemctl restart clipbridge.service
 sudo systemctl status clipbridge.service
 ```
+
+### 通过 HTTPS 反向代理连接
 
 将 Caddy 示例里的域名换成指向主机的域名。加载配置并确认 TLS 证书可用后，在 Windows 客户端填写对应的 `wss://` 地址。 [Caddy 反向代理文档](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming)
 
