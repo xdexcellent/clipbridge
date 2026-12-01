@@ -20,9 +20,8 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::{
-        BeginPaint, CreateDIBSection, DeleteObject, EndPaint, GetStockObject, InvalidateRect,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLOR_WINDOW, DEFAULT_GUI_FONT, DIB_RGB_COLORS,
-        HBITMAP, PAINTSTRUCT,
+        BeginPaint, CreateDIBSection, DeleteObject, EndPaint, InvalidateRect, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, COLOR_WINDOW, DIB_RGB_COLORS, HBITMAP, PAINTSTRUCT,
     },
     System::{
         DataExchange::*,
@@ -38,6 +37,7 @@ use windows_sys::Win32::{
     },
 };
 
+mod settings;
 mod ui;
 
 const TRAY: u32 = WM_APP + 1;
@@ -53,10 +53,6 @@ const RECALL: u32 = 100;
 const RESEND: u32 = 300;
 const SETTINGS_SAVE: usize = 1001;
 const SETTINGS_CANCEL: usize = 1002;
-const EDIT_URL: i32 = 2001;
-const EDIT_KEY: i32 = 2002;
-const EDIT_SLOT: i32 = 2003;
-const EDIT_STARTUP: i32 = 2004;
 const RETRY_CLIPBOARD: usize = 1;
 const RETRY_TRAY: usize = 2;
 const PREVIEW_WIDTH: usize = 32;
@@ -65,6 +61,7 @@ const PREVIEW_HEIGHT: usize = 20;
 struct App {
     hwnd: HWND,
     panel: HWND,
+    settings: settings::Draft,
     data: PathBuf,
     config: Config,
     net: Option<Network>,
@@ -135,11 +132,11 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
         WS_EX_TOOLWINDOW,
         class_name.as_ptr(),
         wide("ClipBridge · 连接设置").as_ptr(),
-        WS_CAPTION | WS_SYSMENU,
+        WS_POPUP | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        512,
-        482,
+        settings::WIDTH,
+        settings::HEIGHT,
         null_mut(),
         null_mut(),
         instance,
@@ -163,6 +160,7 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
     let app = Box::new(RefCell::new(App {
         hwnd,
         panel: null_mut(),
+        settings: settings::Draft::default(),
         data,
         config,
         history,
@@ -191,8 +189,9 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
         SetTimer(hwnd, RETRY_TRAY, 2000, None);
     }
     app.borrow_mut().reconnect();
+    settings::shape(hwnd);
     if app.borrow().config.code.is_empty() && !std::env::args().any(|arg| arg == "--background") {
-        show_settings(hwnd, &app.borrow().config);
+        settings::show(hwnd, &app);
     }
 
     let mut message: MSG = zeroed();
@@ -201,8 +200,10 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
             -1 => break Err(io::Error::last_os_error()),
             0 => break Ok(()),
             _ => {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
+                if !settings::keyboard(hwnd, &message) {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
             }
         }
     };
@@ -291,21 +292,48 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut paint);
-            ui::paint_settings(hwnd, dc);
+            if let Ok(app) = app.try_borrow() {
+                settings::paint(hwnd, dc, &app.settings);
+            }
             EndPaint(hwnd, &paint);
             0
         }
         WM_ERASEBKGND => 1,
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => ui::background(hwnd, w as _, l as _),
-        WM_DRAWITEM if w == SETTINGS_SAVE || w == SETTINGS_CANCEL => {
-            ui::draw_settings_button(&*(l as *const DRAWITEMSTRUCT));
+        WM_PRINTCLIENT => {
+            if let Ok(app) = app.try_borrow() {
+                settings::paint(hwnd, w as _, &app.settings);
+            }
+            0
+        }
+        WM_CTLCOLOREDIT => settings::edit_background(w as _),
+        WM_DRAWITEM => {
+            if let Ok(app) = app.try_borrow() {
+                settings::draw_item(&*(l as *const DRAWITEMSTRUCT), &app.settings);
+            }
             1
+        }
+        WM_NCHITTEST => {
+            let mut point = POINT {
+                x: l as i16 as i32,
+                y: (l >> 16) as i16 as i32,
+            };
+            windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point);
+            if (0..65).contains(&point.y) && point.x < 557 {
+                return HTCAPTION as LRESULT;
+            }
+            HTCLIENT as LRESULT
         }
         WM_COMMAND => {
             match w & 0xffff {
                 SETTINGS_SAVE => save_settings(hwnd, app),
-                SETTINGS_CANCEL => {
+                SETTINGS_CANCEL | settings::CLOSE => {
                     ShowWindow(hwnd, SW_HIDE);
+                }
+                id @ (settings::DEVICE_A | settings::DEVICE_B | settings::STARTUP) => {
+                    settings::change(hwnd, app, id);
+                }
+                id if id == settings::ADDRESS as usize || id == settings::PAIR as usize => {
+                    InvalidateRect(hwnd, null(), 0);
                 }
                 _ => {}
             }
@@ -907,10 +935,7 @@ unsafe fn open_menu(hwnd: HWND, menu: HMENU) -> u32 {
 
 unsafe fn on_menu(hwnd: HWND, app: &RefCell<App>, action: u32, history: &[Entry]) {
     match action {
-        MENU_SETTINGS => {
-            let config = app.borrow().config.clone();
-            show_settings(hwnd, &config);
-        }
+        MENU_SETTINGS => settings::show(hwnd, app),
         MENU_EXIT => {
             DestroyWindow(hwnd);
         }
@@ -1046,150 +1071,6 @@ unsafe fn receive_offer(hwnd: HWND, app: &RefCell<App>, id: u64, name: String, s
     }
 }
 
-unsafe fn show_settings(hwnd: HWND, config: &Config) {
-    if GetDlgItem(hwnd, EDIT_URL).is_null() {
-        control(hwnd, "STATIC", "中转地址", 0, 39, 136, 420, 20, 0);
-        control(
-            hwnd,
-            "EDIT",
-            "",
-            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            39,
-            160,
-            416,
-            31,
-            EDIT_URL,
-        );
-        control(hwnd, "STATIC", "配对码", 0, 39, 205, 420, 20, 0);
-        control(
-            hwnd,
-            "EDIT",
-            "",
-            WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL | ES_PASSWORD) as u32,
-            39,
-            229,
-            416,
-            31,
-            EDIT_KEY,
-        );
-        control(hwnd, "STATIC", "设备编号", 0, 39, 280, 98, 20, 0);
-        control(
-            hwnd,
-            "EDIT",
-            "",
-            WS_BORDER | WS_TABSTOP | ES_UPPERCASE as u32,
-            39,
-            304,
-            58,
-            29,
-            EDIT_SLOT,
-        );
-        control(
-            hwnd,
-            "STATIC",
-            "一台填 A，另一台填 B",
-            0,
-            109,
-            309,
-            136,
-            20,
-            0,
-        );
-        control(
-            hwnd,
-            "BUTTON",
-            "登录 Windows 后自动启动",
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-            254,
-            303,
-            201,
-            28,
-            EDIT_STARTUP,
-        );
-        control(
-            hwnd,
-            "STATIC",
-            "公网 IP 直连请填写 IP:端口 和 CB2. 开头的配对码。",
-            0,
-            23,
-            366,
-            457,
-            20,
-            0,
-        );
-        control(
-            hwnd,
-            "BUTTON",
-            "取消",
-            WS_TABSTOP | BS_OWNERDRAW as u32,
-            260,
-            412,
-            98,
-            34,
-            SETTINGS_CANCEL as i32,
-        );
-        control(
-            hwnd,
-            "BUTTON",
-            "保存连接",
-            WS_TABSTOP | BS_OWNERDRAW as u32,
-            369,
-            412,
-            110,
-            34,
-            SETTINGS_SAVE as i32,
-        );
-    }
-    SetDlgItemTextW(hwnd, EDIT_URL, wide(&config.address).as_ptr());
-    SetDlgItemTextW(hwnd, EDIT_KEY, wide(&config.code).as_ptr());
-    SetDlgItemTextW(
-        hwnd,
-        EDIT_SLOT,
-        wide(if config.slot == 0 { "A" } else { "B" }).as_ptr(),
-    );
-    SendMessageW(
-        GetDlgItem(hwnd, EDIT_STARTUP),
-        BM_SETCHECK,
-        if startup_enabled() { 1 } else { 0 },
-        0,
-    );
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
-}
-
-unsafe fn control(
-    hwnd: HWND,
-    class: &str,
-    label: &str,
-    style: u32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    id: i32,
-) {
-    let window = CreateWindowExW(
-        0,
-        wide(class).as_ptr(),
-        wide(label).as_ptr(),
-        WS_CHILD | WS_VISIBLE | style,
-        x,
-        y,
-        width,
-        height,
-        hwnd,
-        id as usize as _,
-        GetModuleHandleW(null()),
-        null(),
-    );
-    SendMessageW(
-        window,
-        WM_SETFONT,
-        GetStockObject(DEFAULT_GUI_FONT) as usize,
-        1,
-    );
-}
-
 unsafe fn edit(hwnd: HWND, id: i32) -> String {
     let control = GetDlgItem(hwnd, id);
     let mut buffer = vec![0; GetWindowTextLengthW(control).clamp(0, 1024) as usize + 1];
@@ -1200,28 +1081,21 @@ unsafe fn edit(hwnd: HWND, id: i32) -> String {
 }
 
 unsafe fn save_settings(hwnd: HWND, app: &RefCell<App>) {
-    let address = edit(hwnd, EDIT_URL).trim_end_matches('/').to_owned();
-    let code = edit(hwnd, EDIT_KEY);
-    let slot = match edit(hwnd, EDIT_SLOT).as_str() {
-        "A" => 0,
-        "B" => 1,
-        _ => {
-            say(hwnd, "设备编号请选择 A 或 B。", MB_ICONWARNING);
-            return;
-        }
+    let address = edit(hwnd, settings::ADDRESS)
+        .trim_end_matches('/')
+        .to_owned();
+    let code = edit(hwnd, settings::PAIR);
+    let (slot, startup) = {
+        let app = app.borrow();
+        (app.settings.slot, app.settings.startup)
     };
     if !(address.is_empty() && code.is_empty()) && net::endpoint(&address, &code).is_none() {
-        say(
-            hwnd,
-            "请填写有效的中转地址和配对码。IP:端口 直接连接需要 CB2. 开头的配对码。",
-            MB_ICONWARNING,
-        );
+        settings::error(hwnd, app, "请核对中转地址和配对码。");
         return;
     }
-    let startup = SendMessageW(GetDlgItem(hwnd, EDIT_STARTUP), BM_GETCHECK, 0, 0) == 1;
     let previous_startup = startup_enabled();
     if let Err(error) = set_startup(startup) {
-        say(hwnd, &format!("保存自启选项失败\n{error}"), MB_ICONERROR);
+        settings::error(hwnd, app, &format!("保存自启选项失败。{error}"));
         return;
     }
     let config = Config {
@@ -1233,7 +1107,7 @@ unsafe fn save_settings(hwnd: HWND, app: &RefCell<App>) {
     let data = app.borrow().data.clone();
     if let Err(error) = store::save_config(&data, &config) {
         let _ = set_startup(previous_startup);
-        say(hwnd, &format!("保存设置失败\n{error}"), MB_ICONERROR);
+        settings::error(hwnd, app, &format!("保存设置失败。{error}"));
         return;
     }
     {

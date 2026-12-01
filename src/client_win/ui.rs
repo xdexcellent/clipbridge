@@ -1,9 +1,6 @@
 use super::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::{
-    Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
-    Input::KeyboardAndMouse::SetFocus,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 
 const WIDTH: i32 = 416;
 const HEIGHT: i32 = 526;
@@ -14,17 +11,17 @@ const PREVIOUS: u32 = 11;
 const NEXT: u32 = 12;
 const DISMISS: u32 = 13;
 
-const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
+pub(super) const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     r | (g << 8) | (b << 16)
 }
 
 pub(super) const PAPER: COLORREF = rgb(246, 249, 250);
 pub(super) const INK: COLORREF = rgb(19, 41, 55);
-const WHITE: COLORREF = rgb(255, 255, 255);
+pub(super) const WHITE: COLORREF = rgb(255, 255, 255);
 const MUTED: COLORREF = rgb(75, 101, 112);
 const EDGE: COLORREF = rgb(221, 230, 235);
 const MINT: COLORREF = rgb(222, 247, 240);
-const TEAL: COLORREF = rgb(6, 111, 99);
+pub(super) const TEAL: COLORREF = rgb(6, 111, 99);
 const GOLD: COLORREF = rgb(146, 93, 32);
 
 struct Panel {
@@ -34,7 +31,7 @@ struct Panel {
     selected: Option<usize>,
 }
 
-fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT {
         left,
         top,
@@ -43,12 +40,12 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     }
 }
 
-unsafe fn fill(dc: HDC, area: RECT, color: COLORREF) {
+pub(super) unsafe fn fill(dc: HDC, area: RECT, color: COLORREF) {
     SetDCBrushColor(dc, color);
     FillRect(dc, &area, GetStockObject(DC_BRUSH));
 }
 
-unsafe fn card(dc: HDC, area: RECT, color: COLORREF, border: COLORREF, radius: i32) {
+pub(super) unsafe fn card(dc: HDC, area: RECT, color: COLORREF, border: COLORREF, radius: i32) {
     let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
     let pen = SelectObject(dc, GetStockObject(DC_PEN));
     SetDCBrushColor(dc, color);
@@ -66,6 +63,25 @@ unsafe fn card(dc: HDC, area: RECT, color: COLORREF, border: COLORREF, radius: i
     SelectObject(dc, brush);
 }
 
+pub(super) unsafe fn font(height: i32, weight: i32, face: &str) -> HFONT {
+    CreateFontW(
+        -height,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        DEFAULT_PITCH as u32,
+        wide(face).as_ptr(),
+    )
+}
+
 struct Fonts {
     title: HFONT,
     normal: HFONT,
@@ -75,29 +91,11 @@ struct Fonts {
 
 impl Fonts {
     unsafe fn new() -> Self {
-        unsafe fn make(height: i32, weight: i32) -> HFONT {
-            CreateFontW(
-                -height,
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
-                DEFAULT_PITCH as u32,
-                wide("Segoe UI").as_ptr(),
-            )
-        }
         Self {
-            title: make(26, 650),
-            normal: make(15, 400),
-            small: make(13, 400),
-            strong: make(15, 620),
+            title: font(26, 650, "Segoe UI"),
+            normal: font(15, 400, "Microsoft YaHei UI"),
+            small: font(13, 400, "Microsoft YaHei UI"),
+            strong: font(15, 620, "Microsoft YaHei UI"),
         }
     }
 }
@@ -112,7 +110,14 @@ impl Drop for Fonts {
     }
 }
 
-unsafe fn text(dc: HDC, font: HFONT, value: &str, mut area: RECT, color: COLORREF, align: u32) {
+pub(super) unsafe fn text(
+    dc: HDC,
+    font: HFONT,
+    value: &str,
+    mut area: RECT,
+    color: COLORREF,
+    align: u32,
+) {
     let previous = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, color);
@@ -143,7 +148,7 @@ pub(super) unsafe fn app_icon(size: i32, tray: bool) -> HICON {
     }
 }
 
-unsafe fn brand(dc: HDC, x: i32, y: i32, size: i32) {
+pub(super) unsafe fn brand(dc: HDC, x: i32, y: i32, size: i32) {
     DrawIconEx(
         dc,
         x,
@@ -168,79 +173,6 @@ unsafe fn button(dc: HDC, fonts: &Fonts, area: RECT, label: &str, active: bool, 
     };
     card(dc, area, background, border, 13);
     text(dc, fonts.strong, label, area, ink, DT_CENTER);
-}
-
-pub(super) unsafe fn paint_settings(hwnd: HWND, dc: HDC) {
-    let fonts = Fonts::new();
-    let mut bounds: RECT = zeroed();
-    GetClientRect(hwnd, &mut bounds);
-    fill(dc, bounds, PAPER);
-    fill(dc, rect(0, 0, bounds.right, 101), WHITE);
-    fill(dc, rect(0, 100, bounds.right, 101), EDGE);
-    brand(dc, 24, 23, 50);
-    text(
-        dc,
-        fonts.title,
-        "ClipBridge",
-        rect(88, 22, bounds.right - 24, 54),
-        INK,
-        DT_LEFT,
-    );
-    text(
-        dc,
-        fonts.normal,
-        "连接两台电脑",
-        rect(89, 55, bounds.right - 24, 78),
-        MUTED,
-        DT_LEFT,
-    );
-    card(dc, rect(21, 119, bounds.right - 21, 353), WHITE, EDGE, 16);
-    fill(dc, rect(0, 398, bounds.right, 399), EDGE);
-}
-
-pub(super) unsafe fn draw_settings_button(item: &DRAWITEMSTRUCT) {
-    let fonts = Fonts::new();
-    let save = item.CtlID == SETTINGS_SAVE as u32;
-    let label = if save { "保存连接" } else { "取消" };
-    button(
-        item.hDC,
-        &fonts,
-        item.rcItem,
-        label,
-        item.itemState & ODS_SELECTED != 0,
-        save,
-    );
-    if item.itemState & ODS_FOCUS != 0 {
-        let area = rect(
-            item.rcItem.left + 3,
-            item.rcItem.top + 3,
-            item.rcItem.right - 3,
-            item.rcItem.bottom - 3,
-        );
-        DrawFocusRect(item.hDC, &area);
-    }
-}
-
-pub(super) unsafe fn background(hwnd: HWND, dc: HDC, control: HWND) -> LRESULT {
-    let id = GetDlgCtrlID(control);
-    let mut area: RECT = zeroed();
-    GetWindowRect(control, &mut area);
-    let mut origin = POINT {
-        x: area.left,
-        y: area.top,
-    };
-    ScreenToClient(hwnd, &mut origin);
-    SetTextColor(dc, if id == 0 { MUTED } else { INK });
-    SetBkMode(dc, TRANSPARENT as i32);
-    SetDCBrushColor(
-        dc,
-        if (119..353).contains(&origin.y) {
-            WHITE
-        } else {
-            PAPER
-        },
-    );
-    GetStockObject(DC_BRUSH) as LRESULT
 }
 
 pub(super) unsafe fn show_panel(owner: HWND, existing: HWND) -> HWND {
