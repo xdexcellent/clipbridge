@@ -10,6 +10,12 @@
 也能在一台电脑复制文字或图片，在另一台直接 `Ctrl+V`，或一键发送大文件。
 
 <p>
+  <strong>简体中文</strong>
+  &nbsp;|&nbsp;
+  <a href="README.en.md">English</a>
+</p>
+
+<p>
   <a href="https://github.com/xdexcellent/clipbridge/releases/latest">
     <img src="https://img.shields.io/github/v/release/xdexcellent/clipbridge?style=flat-square&color=0f766e&label=Release" alt="Latest Release" />
   </a>
