@@ -34,7 +34,15 @@ use windows_sys::Win32::{
 
 pub const NETWORK_EVENT: u32 = WM_APP + 2;
 
+#[derive(Clone, Copy)]
+pub enum ControlState {
+    Connecting,
+    Connected,
+    Retrying,
+}
+
 pub enum Event {
+    ControlState(ControlState),
     Status(&'static str),
     PeerName(String),
     Pairing {
@@ -426,14 +434,20 @@ async fn send_ws(socket: &mut Socket, message: Message) -> io::Result<()> {
 async fn run_control(settings: Arc<Settings>, mut commands: mpsc::Receiver<Vec<u8>>) {
     let crypto = Crypto::new(&settings.key, settings.slot, false);
     loop {
-        settings.notify.send(Event::Status("正在连接"));
+        settings
+            .notify
+            .send(Event::ControlState(ControlState::Connecting));
         let socket = connect(&settings, "sync").await;
         while commands.try_recv().is_ok() {}
         if let Some(mut socket) = socket {
-            settings.notify.send(Event::Status("已连接中转"));
+            settings
+                .notify
+                .send(Event::ControlState(ControlState::Connected));
             let _ = control_session(&mut socket, &crypto, &mut commands, &settings).await;
         }
-        settings.notify.send(Event::Status("中转未连接，正在重试"));
+        settings
+            .notify
+            .send(Event::ControlState(ControlState::Retrying));
         time::sleep(Duration::from_secs(3)).await;
     }
 }

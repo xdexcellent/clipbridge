@@ -78,6 +78,7 @@ struct App {
     recent_text: VecDeque<(u64, Vec<u8>)>,
     latest_text: Option<(u64, Instant)>,
     status: String,
+    relay_state: net::ControlState,
     marker: u32,
     no_cloud: u32,
     png: u32,
@@ -190,6 +191,7 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
         recent_text: VecDeque::new(),
         latest_text: None,
         status: String::new(),
+        relay_state: net::ControlState::Connecting,
         disk_worker: Some(worker),
         marker: RegisterClipboardFormatW(wide("ClipBridge.InternalClipboardWrite.v1").as_ptr()),
         no_cloud: RegisterClipboardFormatW(wide("CanUploadToCloudClipboard").as_ptr()),
@@ -213,13 +215,14 @@ unsafe fn run_window(data: PathBuf) -> io::Result<()> {
         settings::show(hwnd, &app);
     }
 
+    let _foreground = ui::ForegroundTracker::start();
     let mut message: MSG = zeroed();
     let outcome = loop {
         match GetMessageW(&mut message, null_mut(), 0, 0) {
             -1 => break Err(io::Error::last_os_error()),
             0 => break Ok(()),
             _ => {
-                if !settings::keyboard(hwnd, &message) {
+                if !ui::search_keyboard(&message) && !settings::keyboard(hwnd, &message) {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
@@ -266,8 +269,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         if l as u32 == WM_LBUTTONUP || l as u32 == WM_RBUTTONUP {
             let left = l as u32 == WM_LBUTTONUP;
             if left {
-                let existing = app.borrow().panel;
-                let panel = ui::show_panel(hwnd, existing);
+                let (existing, count) = {
+                    let app = app.borrow();
+                    (app.panel, app.history.len())
+                };
+                let panel = ui::show_panel(hwnd, existing, count);
                 if !panel.is_null() {
                     app.borrow_mut().panel = panel;
                     return 0;
@@ -416,7 +422,7 @@ impl App {
     fn refresh_panel(&self) {
         unsafe {
             if !self.panel.is_null() && IsWindowVisible(self.panel) != 0 {
-                InvalidateRect(self.panel, null(), 0);
+                PostMessageW(self.panel, ui::REFRESH, 0, 0);
             }
         }
     }
@@ -430,6 +436,7 @@ impl App {
 
     fn reconnect(&mut self) {
         self.net = None;
+        self.relay_state = net::ControlState::Connecting;
         self.clipboard_feedback.outgoing.clear();
         while self.events.try_recv().is_ok() {}
         self.latest_text = None;
@@ -497,6 +504,10 @@ impl App {
             remote,
             image,
             size: data.len() as u64,
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs()),
             preview: if image { make_preview(&data) } else { None },
             source: (remote && !self.config.peer_name.is_empty())
                 .then(|| self.config.peer_name.clone()),
@@ -600,6 +611,14 @@ impl App {
 
     fn on_event(&mut self, event: Event) {
         match event {
+            Event::ControlState(state) => {
+                self.relay_state = state;
+                self.status(match state {
+                    net::ControlState::Connecting => "正在连接",
+                    net::ControlState::Connected => "已连接中转",
+                    net::ControlState::Retrying => "中转未连接，正在重试",
+                });
+            }
             Event::Status(status) => self.status(status),
             Event::Text { id, sequence, data } => {
                 if self.net.is_none() {

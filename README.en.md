@@ -107,8 +107,10 @@ The **Connection Settings** window opens automatically on first launch:
 
 | Action | Description |
 | :--- | :--- |
-| **Left-click tray icon** | View recent clipboard history (with image previews and source labels), click any entry to restore it to the local clipboard, or manually resend an entry to the peer. |
+| **Left-click tray icon** | Type part of an entry preview or a device name to filter history. Use the arrow keys to select an entry, press Enter or click to copy, and press Esc to close. Right-click an entry to resend it. |
 | **Right-click tray icon** | **Send File…**, open **Settings…** (device name, launch at sign-in, reconfigure relay), **Pause / Resume Sync**, **Clear History…**, or Exit. |
+
+![ClipBridge tray history panel](docs/images/history-panel.png)
 
 *Launch at Windows sign-in can be enabled in tray settings (off by default).*
 

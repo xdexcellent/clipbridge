@@ -314,7 +314,7 @@ fn check_transfer(direct: bool) {
     );
     for rx in [&in_a, &in_b] {
         wait(rx, Duration::from_secs(5), |event| match event {
-            Event::Status("已连接中转") => Some(()),
+            Event::ControlState(client_net::ControlState::Connected) => Some(()),
             _ => None,
         });
     }

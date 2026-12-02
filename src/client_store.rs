@@ -54,6 +54,8 @@ pub struct Entry {
     pub image: bool,
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -99,6 +101,10 @@ pub enum Disk {
         entry: Entry,
         image: Vec<u8>,
         send: Option<tokio::sync::mpsc::Sender<Bulk>>,
+    },
+    Load {
+        entry: Entry,
+        reply: SyncSender<io::Result<Vec<u8>>>,
     },
     Clear,
 }
@@ -152,6 +158,10 @@ pub fn disk_worker(
                 }
                 put(&dir, &mut history, entry, encoded)
             }),
+            Disk::Load { entry, reply } => {
+                let _ = reply.send(load_entry(&dir, &entry));
+                continue;
+            }
             Disk::Clear => {
                 let result = write(&dir, INDEX, b"[]");
                 if result.is_ok() {

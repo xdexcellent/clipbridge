@@ -1,6 +1,11 @@
 use super::*;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::{
+    Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
+    Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT},
+    Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR},
+};
 use windows_sys::Win32::UI::{
     Controls::WM_MOUSELEAVE,
     HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
@@ -8,23 +13,17 @@ use windows_sys::Win32::UI::{
 };
 
 const WIDTH: i32 = 416;
-const HEIGHT: i32 = 526;
-const ROW_TOP: i32 = 220;
+const HEIGHT: i32 = 508;
+const ROW_TOP: i32 = 142;
 const ROW_HEIGHT: i32 = 50;
-const ROWS: usize = 5;
+const ROWS: usize = 6;
+const SEARCH: i32 = 2401;
+const READ_RESULT: usize = 2;
+const HIDE_COPIED: usize = 3;
+pub(super) const REFRESH: u32 = WM_APP + 5;
 const PREVIOUS: u32 = 11;
 const NEXT: u32 = 12;
 const DISMISS: u32 = 13;
-const ANIMATE_PANEL: usize = 1;
-const ACTIONS: [u32; 6] = [
-    DISMISS,
-    MENU_SEND,
-    MENU_PAUSE,
-    MENU_SETTINGS,
-    PREVIOUS,
-    NEXT,
-];
-
 pub(super) const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     r | (g << 8) | (b << 16)
 }
@@ -36,24 +35,118 @@ const MUTED: COLORREF = rgb(75, 101, 112);
 const EDGE: COLORREF = rgb(221, 230, 235);
 const MINT: COLORREF = rgb(222, 247, 240);
 pub(super) const TEAL: COLORREF = rgb(6, 111, 99);
-const GOLD: COLORREF = rgb(146, 93, 32);
+thread_local! {
+    static LAST_APP: Cell<HWND> = const { Cell::new(null_mut()) };
+}
+
+// Clicking the notification area can make Explorer foreground before the tray callback.
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+        return;
+    }
+    let mut class = [0u16; 64];
+    let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+    let name = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+    if !matches!(
+        name.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Progman"
+            | "WorkerW"
+            | "ClipBridgeHistoryPanel"
+    ) {
+        LAST_APP.set(hwnd);
+    }
+}
+
+pub(super) struct ForegroundTracker(HWINEVENTHOOK);
+impl ForegroundTracker {
+    pub(super) unsafe fn start() -> Self {
+        foreground_changed(null_mut(), 0, GetForegroundWindow(), 0, 0, 0, 0);
+        Self(SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        ))
+    }
+}
+impl Drop for ForegroundTracker {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                UnhookWinEvent(self.0);
+            }
+        }
+    }
+}
+
+struct PendingRead {
+    id: u64,
+    image: bool,
+    sequence: u32,
+    result: Receiver<io::Result<Vec<u8>>>,
+}
 
 struct Panel {
     owner: HWND,
     first: usize,
     rows: usize,
+    desired_rows: usize,
     hovered: u32,
     selected: Option<usize>,
     dpi: Dpi,
-    motion: bool,
     tracking: bool,
-    shown: Option<Instant>,
-    last_frame: Option<Instant>,
-    hover: [f32; ACTIONS.len() + ROWS],
+    query: String,
+    matches: Vec<u64>,
+    feedback: Option<&'static str>,
+    copied: Option<u64>,
+    pending: Option<PendingRead>,
+    return_to: HWND,
+    edit_font: HFONT,
     fonts: OnceCell<Fonts>,
 }
 
 impl Panel {
+    fn filter(&mut self, app: &App) {
+        let selected = self.selected.and_then(|i| self.matches.get(i).copied());
+        self.matches.clear();
+        self.matches.extend(
+            app.history
+                .iter()
+                .filter(|entry| {
+                    self.query.is_empty()
+                        || entry.label.to_lowercase().contains(&self.query)
+                        || entry
+                            .source_label(&app.config.peer_name)
+                            .to_lowercase()
+                            .contains(&self.query)
+                        || (!entry.remote
+                            && app.config.device_name.to_lowercase().contains(&self.query))
+                })
+                .map(|entry| entry.id),
+        );
+        self.selected = selected.and_then(|id| self.matches.iter().position(|other| *other == id));
+        let last_page = self.matches.len().saturating_sub(1) / self.rows * self.rows;
+        self.first = self.first.min(last_page);
+        if let Some(i) = self.selected {
+            self.first = i / self.rows * self.rows;
+        }
+    }
+
     fn offset(&self) -> i32 {
         (ROWS - self.rows) as i32 * ROW_HEIGHT
     }
@@ -62,15 +155,12 @@ impl Panel {
         HEIGHT - self.offset()
     }
 
-    fn hover_slot(&self, action: u32) -> Option<usize> {
-        ACTIONS.iter().position(|id| *id == action).or_else(|| {
-            let row = action.checked_sub(RECALL + self.first as u32)? as usize;
-            (row < self.rows).then_some(ACTIONS.len() + row)
-        })
-    }
-
     fn highlight(&self, action: u32) -> f32 {
-        self.hover_slot(action).map_or(0.0, |slot| self.hover[slot])
+        if self.hovered == action {
+            1.0
+        } else {
+            0.0
+        }
     }
 
     fn fit(&mut self, dpi: Dpi, work: RECT) {
@@ -79,13 +169,13 @@ impl Panel {
         let hidden = (HEIGHT - available).max(0);
         self.rows =
             (ROWS as i32 - (hidden + ROW_HEIGHT - 1) / ROW_HEIGHT).clamp(1, ROWS as i32) as usize;
+        self.rows = self.rows.min(self.desired_rows);
     }
 
     fn page(&mut self, first: usize) {
         self.first = first;
         self.selected = None;
         self.hovered = 0;
-        self.hover.fill(0.0);
     }
 }
 
@@ -257,7 +347,7 @@ struct Fonts {
 impl Fonts {
     unsafe fn new() -> Self {
         Self {
-            title: font(26, 650, "Segoe UI"),
+            title: font(21, 620, "Microsoft YaHei UI"),
             normal: font(15, 400, "Microsoft YaHei UI"),
             small: font(13, 400, "Microsoft YaHei UI"),
             strong: font(15, 620, "Microsoft YaHei UI"),
@@ -339,21 +429,6 @@ pub(super) unsafe fn brand(dc: HDC, x: i32, y: i32, size: i32) {
     );
 }
 
-unsafe fn button(dc: HDC, fonts: &Fonts, area: RECT, label: &str, hover: f32, accent: bool) {
-    let (background, border, ink) = if accent {
-        let color = mix(TEAL, rgb(8, 94, 83), hover);
-        (color, color, WHITE)
-    } else {
-        (
-            mix(WHITE, MINT, hover),
-            mix(EDGE, rgb(136, 205, 187), hover),
-            mix(INK, TEAL, hover),
-        )
-    };
-    card(dc, area, background, border, 13);
-    text(dc, fonts.strong, label, area, ink, DT_CENTER);
-}
-
 unsafe fn panel_shape(hwnd: HWND, width: i32, height: i32, dpi: Dpi) {
     let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, dpi.pixels(24), dpi.pixels(24));
     if !region.is_null() && SetWindowRgn(hwnd, region, 0) == 0 {
@@ -361,83 +436,14 @@ unsafe fn panel_shape(hwnd: HWND, width: i32, height: i32, dpi: Dpi) {
     }
 }
 
-unsafe fn client_animations() -> bool {
-    let mut enabled: BOOL = 1;
-    SystemParametersInfoW(
-        SPI_GETCLIENTAREAANIMATION,
-        0,
-        (&mut enabled as *mut BOOL).cast(),
-        0,
-    );
-    enabled != 0
-}
-
-unsafe fn start_animation(hwnd: HWND, panel: &mut Panel) {
-    if panel.last_frame.is_none() {
-        panel.last_frame = Some(Instant::now());
-    }
-    if SetTimer(hwnd, ANIMATE_PANEL, 15, None) == 0 {
-        panel.shown = None;
-        panel.last_frame = None;
-        panel.hover.fill(0.0);
-        if let Some(slot) = panel.hover_slot(panel.hovered) {
-            panel.hover[slot] = 1.0;
-        }
-        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-        InvalidateRect(hwnd, null(), 0);
-    }
-}
-
 unsafe fn hover_panel(hwnd: HWND, panel: &mut Panel, action: u32) {
-    if panel.hovered == action {
-        return;
-    }
-    panel.hovered = action;
-    if panel.motion {
-        start_animation(hwnd, panel);
-    } else {
-        panel.hover.fill(0.0);
-        if let Some(slot) = panel.hover_slot(action) {
-            panel.hover[slot] = 1.0;
-        }
+    if panel.hovered != action {
+        panel.hovered = action;
         InvalidateRect(hwnd, null(), 0);
     }
 }
 
-unsafe fn tick_panel(hwnd: HWND, panel: &mut Panel) {
-    let now = Instant::now();
-    let dt = panel
-        .last_frame
-        .replace(now)
-        .map_or(0.016, |last| (now - last).as_secs_f32());
-    if let Some(shown) = panel.shown {
-        let elapsed = ((now - shown).as_secs_f32() / 0.18).min(1.0);
-        SetLayeredWindowAttributes(
-            hwnd,
-            0,
-            (ease_out(elapsed) * 255.0).round() as u8,
-            LWA_ALPHA,
-        );
-        if elapsed == 1.0 {
-            panel.shown = None;
-        }
-    }
-    let target = panel.hover_slot(panel.hovered);
-    let factor = 1.0 - (-dt * 24.0).exp();
-    let mut changed = false;
-    for (slot, amount) in panel.hover.iter_mut().enumerate() {
-        changed |= approach(amount, if target == Some(slot) { 1.0 } else { 0.0 }, factor);
-    }
-    if changed {
-        InvalidateRect(hwnd, null(), 0);
-    }
-    if !changed && panel.shown.is_none() {
-        KillTimer(hwnd, ANIMATE_PANEL);
-        panel.last_frame = None;
-    }
-}
-
-pub(super) unsafe fn show_panel(owner: HWND, existing: HWND) -> HWND {
+pub(super) unsafe fn show_panel(owner: HWND, existing: HWND, count: usize) -> HWND {
     let mut anchor: POINT = zeroed();
     GetCursorPos(&mut anchor);
     if !existing.is_null() && IsWindowVisible(existing) != 0 {
@@ -459,10 +465,10 @@ pub(super) unsafe fn show_panel(owner: HWND, existing: HWND) -> HWND {
             return null_mut();
         }
         let window = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class_name.as_ptr(),
             wide("ClipBridge 历史").as_ptr(),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
             WIDTH,
@@ -477,17 +483,46 @@ pub(super) unsafe fn show_panel(owner: HWND, existing: HWND) -> HWND {
                 owner,
                 first: 0,
                 rows: ROWS,
+                desired_rows: ROWS,
                 hovered: 0,
                 selected: None,
                 dpi: Dpi::default(),
-                motion: true,
                 tracking: false,
-                shown: None,
-                last_frame: None,
-                hover: [0.0; ACTIONS.len() + ROWS],
+                query: String::new(),
+                matches: Vec::new(),
+                feedback: None,
+                copied: None,
+                pending: None,
+                return_to: null_mut(),
+                edit_font: null_mut(),
                 fonts: OnceCell::new(),
             });
             SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(panel) as isize);
+            let search = CreateWindowExW(
+                0,
+                wide("EDIT").as_ptr(),
+                null(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                1,
+                1,
+                window,
+                SEARCH as usize as _,
+                instance,
+                null(),
+            );
+            if search.is_null() {
+                DestroyWindow(window);
+                return null_mut();
+            }
+            SendMessageW(search, EM_SETLIMITTEXT, 128, 0);
+            SendMessageW(
+                search,
+                EM_SETCUEBANNER,
+                1,
+                wide("记录摘要或设备名称").as_ptr() as isize,
+            );
         }
         window
     } else {
@@ -504,13 +539,17 @@ pub(super) unsafe fn show_panel(owner: HWND, existing: HWND) -> HWND {
     };
     GetMonitorInfoW(monitor, &mut info);
     let work = info.rcWork;
-    let (width, height, motion) = {
+    let (width, height) = {
         let panel = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel);
         panel.page(0);
-        panel.last_frame = None;
+        panel.desired_rows = count.clamp(3, ROWS);
         panel.fit(dpi, work);
-        panel.motion = client_animations();
-        (dpi.pixels(WIDTH), dpi.pixels(panel.height()), panel.motion)
+        panel.query.clear();
+        panel.copied = None;
+        panel.feedback = None;
+        foreground_changed(null_mut(), 0, GetForegroundWindow(), 0, 0, 0, 0);
+        panel.return_to = LAST_APP.get();
+        (dpi.pixels(WIDTH), dpi.pixels(panel.height()))
     };
     let x = (anchor.x - width + dpi.pixels(20))
         .max(work.left + 8)
@@ -523,36 +562,29 @@ pub(super) unsafe fn show_panel(owner: HWND, existing: HWND) -> HWND {
     } else {
         bottom - height
     };
-    SetLayeredWindowAttributes(hwnd, 0, if motion { 0 } else { 255 }, LWA_ALPHA);
+    position_search(hwnd, dpi);
+    SetDlgItemTextW(hwnd, SEARCH, wide("").as_ptr());
+    SendMessageW(hwnd, REFRESH, 0, 0);
     panel_shape(hwnd, width, height, dpi);
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
-    InvalidateRect(hwnd, null(), 0);
-    if motion {
-        let panel = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel);
-        panel.shown = Some(Instant::now());
-        start_animation(hwnd, panel);
-    }
     SetForegroundWindow(hwnd);
-    SetFocus(hwnd);
+    SetFocus(GetDlgItem(hwnd, SEARCH));
+    InvalidateRect(hwnd, null(), 0);
     hwnd
 }
 
 fn body_action(panel: &Panel, x: i32, y: i32, total: usize, can_send: bool) -> u32 {
-    if (366..398).contains(&x) && (21..53).contains(&y) {
+    if (374..410).contains(&x) && (4..40).contains(&y) {
         return DISMISS;
     }
-    if (134..169).contains(&y) {
+    let footer = panel.height() - 36;
+    if (footer..footer + 32).contains(&y) {
         return match x {
-            20..=136 if can_send => MENU_SEND,
-            148..=263 => MENU_PAUSE,
-            276..=395 => MENU_SETTINGS,
-            _ => 0,
-        };
-    }
-    if (478 - panel.offset()..509 - panel.offset()).contains(&y) {
-        return match x {
-            286..=336 if panel.first > 0 => PREVIOUS,
-            345..=395 if panel.first + panel.rows < total => NEXT,
+            12..=92 if can_send => MENU_SEND,
+            99..=178 => MENU_PAUSE,
+            184..=245 => MENU_SETTINGS,
+            291..=340 if panel.first > 0 => PREVIOUS,
+            345..=403 if panel.first + panel.rows < total => NEXT,
             _ => 0,
         };
     }
@@ -610,169 +642,131 @@ unsafe fn preview(dc: HDC, entry: &Entry, x: i32, y: i32) -> bool {
 unsafe fn paint_panel(dc: HDC, panel: &Panel, app: &App) {
     let fonts = panel.fonts.get_or_init(|| Fonts::new());
     let height = panel.height();
-    let footer = panel.offset();
     fill(dc, rect(0, 0, WIDTH, height), EDGE);
-    fill(dc, rect(1, 1, WIDTH - 1, height - 1), PAPER);
-    for y in (1..75).step_by(2) {
-        fill(
-            dc,
-            rect(1, y, WIDTH - 1, (y + 2).min(75)),
-            mix(WHITE, rgb(225, 247, 242), (y - 1) as f32 / 74.0),
-        );
-    }
-    fill(dc, rect(0, 75, WIDTH, 76), EDGE);
-    brand(dc, 17, 13, 47);
-    text(
-        dc,
-        fonts.title,
-        "ClipBridge",
-        rect(72, 14, 350, 48),
-        INK,
-        DT_LEFT,
-    );
-    text(
-        dc,
-        fonts.small,
-        if app.config.peer_name.is_empty() {
-            "跨设备剪贴板"
-        } else {
-            &app.config.peer_name
-        },
-        rect(73, 48, 340, 66),
-        MUTED,
-        DT_LEFT,
-    );
-    let close_hover = panel.highlight(DISMISS);
-    if close_hover > 0.0 {
-        let surface = mix(rgb(236, 249, 246), MINT, close_hover);
-        card(dc, rect(366, 21, 398, 53), surface, surface, 12);
-    }
-    text(
-        dc,
-        fonts.title,
-        "×",
-        rect(366, 21, 398, 53),
-        MUTED,
-        DT_CENTER,
-    );
-
-    card(dc, rect(20, 89, 396, 122), MINT, MINT, 12);
-    let status = if app.errors.try_recv().is_ok() {
-        "历史写盘失败"
-    } else {
-        app.status.as_str()
-    };
-    let color = if status.starts_with("已") {
-        TEAL
-    } else {
-        GOLD
-    };
-    card(dc, rect(33, 103, 41, 111), color, color, 8);
-    text(
-        dc,
-        fonts.normal,
-        status,
-        rect(51, 89, 384, 122),
-        INK,
-        DT_LEFT,
-    );
-
-    button(
-        dc,
-        fonts,
-        rect(20, 134, 137, 169),
-        "发送文件",
-        panel.highlight(MENU_SEND),
-        app.net.is_some(),
-    );
-    if app.net.is_none() {
-        card(dc, rect(20, 134, 137, 169), PAPER, EDGE, 13);
-        text(
-            dc,
-            fonts.strong,
-            "发送文件",
-            rect(20, 134, 137, 169),
-            MUTED,
-            DT_CENTER,
-        );
-    }
-    button(
-        dc,
-        fonts,
-        rect(148, 134, 264, 169),
-        if app.config.paused {
-            "恢复同步"
-        } else {
-            "暂停同步"
-        },
-        panel.highlight(MENU_PAUSE),
-        false,
-    );
-    button(
-        dc,
-        fonts,
-        rect(276, 134, 396, 169),
-        "连接设置",
-        panel.highlight(MENU_SETTINGS),
-        false,
-    );
-
+    fill(dc, rect(1, 1, WIDTH - 1, height - 1), WHITE);
+    fill(dc, rect(0, 0, WIDTH, 44), rgb(20, 61, 64));
+    brand(dc, 16, 9, 26);
     text(
         dc,
         fonts.strong,
+        "ClipBridge",
+        rect(51, 0, 147, 44),
+        WHITE,
+        DT_LEFT,
+    );
+    let connection = if app.config.paused {
+        "已暂停"
+    } else if !app.config.paired() {
+        "尚未配对"
+    } else {
+        match app.relay_state {
+            net::ControlState::Connected => "中转已连接",
+            net::ControlState::Connecting => "连接中",
+            net::ControlState::Retrying => "重连中",
+        }
+    };
+    let peer = if app.config.peer_name.is_empty() {
+        connection.to_owned()
+    } else {
+        format!("{} · {connection}", app.config.peer_name)
+    };
+    text(
+        dc,
+        fonts.small,
+        &peer,
+        rect(151, 0, 365, 44),
+        rgb(207, 231, 224),
+        DT_RIGHT,
+    );
+    text(
+        dc,
+        fonts.strong,
+        "×",
+        rect(374, 4, 410, 40),
+        WHITE,
+        DT_CENTER,
+    );
+    text(
+        dc,
+        fonts.title,
         "剪贴板历史",
-        rect(20, 187, 204, 212),
+        rect(20, 50, 280, 87),
         INK,
         DT_LEFT,
     );
     text(
         dc,
         fonts.small,
-        &format!("{} 条", app.history.len()),
-        rect(276, 187, 396, 212),
+        &format!("{} 条", panel.matches.len()),
+        rect(286, 50, 396, 87),
         MUTED,
         DT_RIGHT,
     );
-    if app.history.is_empty() {
-        let bottom = 400.min(height - 57);
-        card(dc, rect(20, 220, 396, bottom), WHITE, EDGE, 14);
-        let center = (220 + bottom) / 2;
+    card(dc, rect(20, 92, 396, 129), PAPER, EDGE, 12);
+    let pen = SelectObject(dc, GetStockObject(DC_PEN));
+    let brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    SetDCPenColor(dc, MUTED);
+    Ellipse(dc, 32, 103, 43, 114);
+    MoveToEx(dc, 41, 112, null_mut());
+    LineTo(dc, 46, 117);
+    SelectObject(dc, brush);
+    SelectObject(dc, pen);
+    text(
+        dc,
+        fonts.small,
+        "搜索",
+        rect(53, 92, 88, 129),
+        MUTED,
+        DT_LEFT,
+    );
+    if panel.matches.is_empty() {
+        let (title, hint) = if panel.query.is_empty() {
+            ("暂无剪贴板历史", "复制文字或图片后，就能在这里找到。")
+        } else {
+            ("没有匹配的记录", "可尝试更短的关键词，或搜索来源设备。")
+        };
+        let mid = ROW_TOP + panel.rows as i32 * ROW_HEIGHT / 2;
         text(
             dc,
             fonts.strong,
-            "暂无剪贴板历史",
-            rect(33, center - 21, 383, center + 5),
+            title,
+            rect(24, mid - 29, 392, mid),
             INK,
             DT_CENTER,
         );
         text(
             dc,
             fonts.small,
-            "复制文字或图片后，记录会出现在这里。",
-            rect(33, center + 7, 383, center + 29),
+            hint,
+            rect(24, mid, 392, mid + 26),
             MUTED,
             DT_CENTER,
         );
     }
-    for (offset, entry) in app
-        .history
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    for (offset, id) in panel
+        .matches
         .iter()
         .skip(panel.first)
         .take(panel.rows)
         .enumerate()
     {
+        let Some(entry) = app.history.iter().find(|entry| entry.id == *id) else {
+            continue;
+        };
         let y = ROW_TOP + offset as i32 * ROW_HEIGHT;
         let index = panel.first + offset;
-        let selected = panel.selected == Some(index);
         let hover = panel.highlight(RECALL + index as u32);
-        let amount = if selected { hover.max(0.8) } else { hover };
+        let amount = if panel.selected == Some(index) {
+            hover.max(0.8)
+        } else {
+            hover
+        };
         let surface = mix(WHITE, MINT, amount);
-        let border = mix(EDGE, rgb(128, 195, 180), amount);
-        card(dc, rect(20, y, 396, y + 43), surface, border, 13);
-        if amount > 0.0 {
-            let accent = mix(surface, TEAL, amount);
-            card(dc, rect(22, y + 12, 25, y + 31), accent, accent, 3);
-        }
+        card(dc, rect(18, y, 398, y + 45), surface, surface, 10);
         card(
             dc,
             rect(30, y + 6, 64, y + 37),
@@ -794,55 +788,245 @@ unsafe fn paint_panel(dc: HDC, panel: &Panel, app: &App) {
             dc,
             fonts.normal,
             &entry.label,
-            rect(75, y + 3, 383, y + 23),
+            rect(75, y + 3, 363, y + 23),
             INK,
             DT_LEFT,
         );
         text(
             dc,
             fonts.small,
-            entry.source_label(&app.config.peer_name),
+            &history_detail(entry, &app.config.peer_name, now),
             rect(75, y + 23, 383, y + 40),
             MUTED,
             DT_LEFT,
         );
+        if panel.copied == Some(entry.id) {
+            text(
+                dc,
+                fonts.strong,
+                "✓",
+                rect(368, y + 2, 396, y + 43),
+                TEAL,
+                DT_CENTER,
+            );
+        }
     }
-    fill(dc, rect(20, 473 - footer, 396, 474 - footer), EDGE);
+    let info = height - 66;
+    fill(dc, rect(18, info, 398, info + 1), EDGE);
     text(
         dc,
         fonts.small,
-        "点击复制 · 右键发送",
-        rect(20, 478 - footer, 270, 509 - footer),
+        panel.feedback.unwrap_or(&app.status),
+        rect(20, info + 2, 268, info + 28),
         MUTED,
         DT_LEFT,
     );
-    if panel.first > 0 {
-        button(
-            dc,
-            fonts,
-            rect(286, 478 - footer, 337, 509 - footer),
-            "上页",
-            panel.highlight(PREVIOUS),
-            false,
-        );
-    }
-    if panel.first + panel.rows < app.history.len() {
-        button(
-            dc,
-            fonts,
-            rect(345, 478 - footer, 396, 509 - footer),
+    text(
+        dc,
+        fonts.small,
+        "↑↓ 选择  ↵ 复制",
+        rect(265, info + 2, 396, info + 28),
+        MUTED,
+        DT_RIGHT,
+    );
+    let top = height - 36;
+    for (id, left, right, label, enabled) in [
+        (MENU_SEND, 12, 92, "发送文件", app.net.is_some()),
+        (
+            MENU_PAUSE,
+            99,
+            178,
+            if app.config.paused {
+                "恢复同步"
+            } else {
+                "暂停同步"
+            },
+            true,
+        ),
+        (MENU_SETTINGS, 184, 245, "设置", true),
+        (PREVIOUS, 291, 340, "上页", panel.first > 0),
+        (
+            NEXT,
+            345,
+            403,
             "下页",
-            panel.highlight(NEXT),
-            false,
-        );
+            panel.first + panel.rows < panel.matches.len(),
+        ),
+    ] {
+        if enabled {
+            let area = rect(left, top, right, top + 28);
+            let surface = mix(WHITE, MINT, panel.highlight(id));
+            card(dc, area, surface, surface, 8);
+            text(dc, fonts.small, label, area, TEAL, DT_CENTER);
+        } else if id == MENU_SEND {
+            text(
+                dc,
+                fonts.small,
+                label,
+                rect(left, top, right, top + 28),
+                MUTED,
+                DT_CENTER,
+            );
+        }
     }
 }
 
-unsafe fn panel_action(hwnd: HWND, owner: HWND, app: &RefCell<App>, action: u32) {
-    let history = app.borrow().history.clone();
+fn history_detail(entry: &Entry, peer: &str, now: u64) -> String {
+    let source = entry.source_label(peer);
+    let Some(time) = entry.created_at else {
+        return source.to_owned();
+    };
+    let ago = now.saturating_sub(time);
+    let age = match ago {
+        0..60 => "刚刚".to_owned(),
+        60..3600 => format!("{} 分钟前", ago / 60),
+        3600..86400 => format!("{} 小时前", ago / 3600),
+        _ => format!("{} 天前", ago / 86400),
+    };
+    format!("{source} · {age}")
+}
+
+unsafe fn position_search(hwnd: HWND, dpi: Dpi) {
+    let control = GetDlgItem(hwnd, SEARCH);
+    if control.is_null() {
+        return;
+    }
+    let face = font(dpi.pixels(15), 400, "Microsoft YaHei UI");
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel;
+    let old = std::mem::replace(&mut (*ptr).edit_font, face);
+    SendMessageW(control, WM_SETFONT, face as usize, 1);
+    if !old.is_null() {
+        DeleteObject(old);
+    }
+    SetWindowPos(
+        control,
+        null_mut(),
+        dpi.pixels(91),
+        dpi.pixels(99),
+        dpi.pixels(292),
+        dpi.pixels(23),
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+pub(super) unsafe fn search_keyboard(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN
+        || !matches!(msg.wParam, 0x1b | 0x0d | 0x26 | 0x28)
+        || GetDlgCtrlID(msg.hwnd) != SEARCH
+    {
+        return false;
+    }
+    let context = ImmGetContext(msg.hwnd);
+    if !context.is_null() {
+        let composing = ImmGetCompositionStringW(context, GCS_COMPSTR, null_mut(), 0) > 0;
+        ImmReleaseContext(msg.hwnd, context);
+        if composing {
+            return false;
+        }
+    }
+    SendMessageW(GetParent(msg.hwnd), WM_KEYDOWN, msg.wParam, msg.lParam);
+    true
+}
+
+unsafe fn complete_copy(
+    hwnd: HWND,
+    panel: &mut Panel,
+    app: &RefCell<App>,
+    id: u64,
+    image: bool,
+    sequence: u32,
+    data: io::Result<Vec<u8>>,
+) {
+    let feedback = match data {
+        Err(_) => "记录无法读取，请选择其他记录",
+        Ok(_) if sequence != GetClipboardSequenceNumber() => "剪贴板已更新，请再选一次",
+        Ok(bytes) => {
+            let content = ClipboardContent::new(image, &bytes);
+            let written = app
+                .borrow_mut()
+                .put_clipboard(content, &bytes, Some(sequence));
+            if written {
+                app.borrow_mut().status("已复制历史记录");
+                panel.feedback = Some("✓ 已复制");
+                panel.copied = Some(id);
+                let target = panel.return_to;
+                InvalidateRect(hwnd, null(), 0);
+                UpdateWindow(hwnd);
+                if GetForegroundWindow() == hwnd
+                    && IsWindowVisible(target) != 0
+                    && IsIconic(target) == 0
+                {
+                    SetForegroundWindow(target);
+                }
+                if SetTimer(hwnd, HIDE_COPIED, 200, None) == 0 {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return;
+            }
+            "剪贴板正在使用，请重试"
+        }
+    };
+    panel.feedback = Some(feedback);
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn recall(hwnd: HWND, panel: &mut Panel, app: &RefCell<App>, entry: Entry) {
+    panel.pending = None;
+    KillTimer(hwnd, READ_RESULT);
+    let sequence = GetClipboardSequenceNumber();
+    let cached = app
+        .borrow()
+        .recent_text
+        .iter()
+        .find(|(id, _)| *id == entry.id)
+        .map(|(_, data)| data.clone());
+    if let Some(bytes) = cached {
+        complete_copy(hwnd, panel, app, entry.id, false, sequence, Ok(bytes));
+        return;
+    }
+    let (reply, result) = mpsc::sync_channel(1);
+    let pending = PendingRead {
+        id: entry.id,
+        image: entry.image,
+        sequence,
+        result,
+    };
+    if app
+        .borrow()
+        .disk
+        .try_send(Disk::Load { entry, reply })
+        .is_ok()
+        && SetTimer(hwnd, READ_RESULT, 16, None) != 0
+    {
+        panel.pending = Some(pending);
+        panel.feedback = Some("正在读取记录…");
+    } else {
+        panel.feedback = Some("历史记录暂忙，请重试");
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn panel_action(hwnd: HWND, panel: &mut Panel, app: &RefCell<App>, action: u32) {
+    if (RECALL..RESEND).contains(&action) {
+        let entry = panel
+            .matches
+            .get((action - RECALL) as usize)
+            .and_then(|id| {
+                app.borrow()
+                    .history
+                    .iter()
+                    .find(|entry| entry.id == *id)
+                    .cloned()
+            });
+        if let Some(entry) = entry {
+            recall(hwnd, panel, app, entry);
+        }
+        return;
+    }
+    let owner = panel.owner;
     ShowWindow(hwnd, SW_HIDE);
     if action != DISMISS {
-        on_menu(owner, app, action, &history);
+        on_menu(owner, app, action, &[]);
     }
 }
 
@@ -855,6 +1039,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
     let app = (GetWindowLongPtrW(owner, GWLP_USERDATA) as *const RefCell<App>).as_ref();
     if msg == WM_NCDESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DeleteObject(panel.edit_font);
         drop(Box::from_raw(ptr));
         return DefWindowProcW(hwnd, msg, w, l);
     }
@@ -865,6 +1050,55 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
     let y = panel.dpi.logical((l >> 16) as i16 as i32);
     match msg {
         WM_ERASEBKGND => return 1,
+        WM_CTLCOLOREDIT => {
+            let dc = w as HDC;
+            SetTextColor(dc, INK);
+            SetBkColor(dc, PAPER);
+            SetDCBrushColor(dc, PAPER);
+            return GetStockObject(DC_BRUSH) as LRESULT;
+        }
+        WM_COMMAND if w & 0xffff == SEARCH as usize && (w >> 16) == EN_CHANGE as usize => {
+            panel.query = edit(hwnd, SEARCH).to_lowercase();
+            panel.page(0);
+            panel.pending = None;
+            panel.feedback = None;
+            KillTimer(hwnd, READ_RESULT);
+            if let Ok(app) = app.try_borrow() {
+                panel.filter(&app);
+            }
+            InvalidateRect(hwnd, null(), 0);
+            return 0;
+        }
+        REFRESH => {
+            if let Ok(app) = app.try_borrow() {
+                panel.filter(&app);
+                if app.errors.try_recv().is_ok() {
+                    panel.feedback = Some("历史写盘失败");
+                }
+            }
+            InvalidateRect(hwnd, null(), 0);
+            return 0;
+        }
+        WM_TIMER if w == READ_RESULT => {
+            if let Some(read) = panel.pending.take() {
+                let result = match read.result.try_recv() {
+                    Ok(data) => data,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        panel.pending = Some(read);
+                        return 0;
+                    }
+                    Err(_) => Err(io::Error::other("history worker disconnected")),
+                };
+                KillTimer(hwnd, READ_RESULT);
+                complete_copy(hwnd, panel, app, read.id, read.image, read.sequence, result);
+            }
+            return 0;
+        }
+        WM_TIMER if w == HIDE_COPIED => {
+            KillTimer(hwnd, HIDE_COPIED);
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
+        }
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut paint);
@@ -902,6 +1136,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                 let work = monitor.rcWork;
                 let x = frame.left.min(work.right - width - 8).max(work.left + 8);
                 let y = frame.top.min(work.bottom - height - 8).max(work.top + 8);
+                position_search(hwnd, dpi);
                 panel_shape(hwnd, width, height, dpi);
                 SetWindowPos(
                     hwnd,
@@ -916,14 +1151,11 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             }
             return 0;
         }
-        WM_TIMER if w == ANIMATE_PANEL => {
-            tick_panel(hwnd, panel);
-            return 0;
-        }
         WM_SHOWWINDOW if w == 0 => {
-            KillTimer(hwnd, ANIMATE_PANEL);
-            panel.shown = None;
-            panel.last_frame = None;
+            KillTimer(hwnd, READ_RESULT);
+            KillTimer(hwnd, HIDE_COPIED);
+            panel.pending = None;
+            panel.copied = None;
             panel.fonts.take();
             if panel.tracking {
                 let mut tracking = TRACKMOUSEEVENT {
@@ -942,13 +1174,17 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             hover_panel(hwnd, panel, 0);
             return 0;
         }
-        WM_ACTIVATE if w & 0xffff == WA_INACTIVE as usize && IsWindowVisible(hwnd) != 0 => {
+        WM_ACTIVATE
+            if w & 0xffff == WA_INACTIVE as usize
+                && panel.copied.is_none()
+                && IsWindowVisible(hwnd) != 0 =>
+        {
             ShowWindow(hwnd, SW_HIDE);
             return 0;
         }
         WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP => {
             let action = if let Ok(app) = app.try_borrow() {
-                body_action(panel, x, y, app.history.len(), app.net.is_some())
+                body_action(panel, x, y, panel.matches.len(), app.net.is_some())
             } else {
                 return 0;
             };
@@ -975,38 +1211,58 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                         InvalidateRect(hwnd, null(), 0);
                     }
                     0 => {}
-                    _ => panel_action(hwnd, owner, app, action),
+                    _ => panel_action(hwnd, panel, app, action),
                 }
             } else if (RECALL..RESEND).contains(&action) {
-                let (online, history) = {
-                    let app = app.borrow();
-                    (app.net.is_some(), app.history.clone())
+                let id = panel.matches[(action - RECALL) as usize];
+                let Some(entry) = app
+                    .borrow()
+                    .history
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .cloned()
+                else {
+                    return 0;
                 };
                 let menu = CreatePopupMenu();
-                menu_label(menu, action, 0, "复制到本机");
+                menu_label(menu, RECALL, 0, "复制到本机");
                 menu_label(
                     menu,
-                    RESEND + action - RECALL,
-                    if online { 0 } else { MF_GRAYED },
+                    RESEND,
+                    if app.borrow().net.is_some() {
+                        0
+                    } else {
+                        MF_GRAYED
+                    },
                     "发送到另一台",
                 );
-                let selected = open_menu(owner, menu);
-                if selected > 0 {
-                    ShowWindow(hwnd, SW_HIDE);
-                    on_menu(owner, app, selected, &history);
+                match open_menu(hwnd, menu) {
+                    RECALL => recall(hwnd, panel, app, entry),
+                    RESEND => {
+                        ShowWindow(hwnd, SW_HIDE);
+                        on_menu(owner, app, RESEND, &[entry]);
+                    }
+                    _ => {}
                 }
             }
             return 0;
         }
         WM_KEYDOWN => {
-            let total = app.borrow().history.len();
+            let total = panel.matches.len();
             match w as u16 {
                 0x1b => {
+                    let target = panel.return_to;
+                    if GetForegroundWindow() == hwnd
+                        && IsWindowVisible(target) != 0
+                        && IsIconic(target) == 0
+                    {
+                        SetForegroundWindow(target);
+                    }
                     ShowWindow(hwnd, SW_HIDE);
                 }
                 0x0d => {
-                    if let Some(i) = panel.selected.filter(|i| *i < total) {
-                        panel_action(hwnd, owner, app, RECALL + i as u32);
+                    if let Some(i) = panel.selected.or(Some(panel.first)).filter(|i| *i < total) {
+                        panel_action(hwnd, panel, app, RECALL + i as u32);
                     }
                 }
                 0x26 | 0x28 if total > 0 => {
@@ -1029,7 +1285,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             return 0;
         }
         WM_MOUSEWHEEL => {
-            let total = app.borrow().history.len();
+            let total = panel.matches.len();
             let delta = (w >> 16) as i16;
             let first = if delta > 0 {
                 panel.first.saturating_sub(panel.rows)
